@@ -25,13 +25,15 @@ jobs:
               rm -rf deps/build; touch deps/done
             fi
             ls deps/lib
-            # the libraries built here, before the toolchain own ones
-            ls deps/lib/pkgconfig; cat $(command -v aarch64-none-elf-pkg-config) | head -20
-            export PKG_CONFIG_PATH=/src/deps/lib/pkgconfig
-            aarch64-none-elf-pkg-config --modversion sndfile; aarch64-none-elf-pkg-config --variable pc_path pkg-config
+            # the libraries built here, before the toolchain own ones: the
+            # toolchain pkg-config wrapper resets PKG_CONFIG_PATH, so one of ours
+            printf "#!/bin/sh\nexport PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR=\nexport PKG_CONFIG_LIBDIR=/src/deps/lib/pkgconfig:$DEVKITPRO/portlibs/switch2/lib/pkgconfig:$DEVKITPRO/portlibs/switch/lib/pkgconfig\nexec pkg-config --static \"\$@\"\n" > /usr/local/bin/switch2-pkg-config
+            chmod +x /usr/local/bin/switch2-pkg-config
+            switch2-pkg-config --modversion sndfile
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON \
               -DCMAKE_PREFIX_PATH=/src/deps -DCMAKE_FIND_ROOT_PATH=/src/deps \
+              -DPKG_CONFIG_EXECUTABLE=/usr/local/bin/switch2-pkg-config \
               -DLIBRETRO=ON -DRELEASE=ON -DDYNAREC=OFF > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
             ninja -C build -k 0 86Box > make.log 2>&1; rc=$?
             tail -1 make.log | cut -c1-200; grep -c "^FAILED" make.log
