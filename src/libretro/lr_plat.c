@@ -28,9 +28,6 @@
 #include <86box/hdd.h>
 #include <86box/path.h>
 #include <86box/plat.h>
-#include <86box/device.h>
-#include <86box/scsi_device.h>
-#include <86box/md.h>
 #include <86box/ui.h>
 #include <86box/version.h>
 #include "cpu.h"
@@ -935,41 +932,3 @@ plat_ui_language(char *outbuf, int len)
 }
 
 int usb_activity = 1;
-
-/* Magnetic disks (md.c): changed as SDL's frontend does, without a status bar */
-void
-md_eject(uint8_t id)
-{
-    md_t *dev = (md_t *) md_drives[id].priv;
-    if (!dev)
-        return;
-
-    md_disk_close(dev);
-    if (md_drives[id].bus_type)
-        md_insert(dev);
-    config_save();
-}
-
-void
-md_mount(uint8_t id, char *fn, uint8_t wp)
-{
-    md_t *dev = (md_t *) md_drives[id].priv;
-    if (!dev)
-        return;
-
-    md_disk_close(dev);
-    md_drives[id].read_only = wp;
-    md_load(dev, fn, 0);
-    config_save();
-}
-
-void
-md_reload(uint8_t id)
-{
-    md_t *dev = (md_t *) md_drives[id].priv;
-    if (!dev)
-        return;
-
-    md_disk_reload(dev);
-    config_save();
-}

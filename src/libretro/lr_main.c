@@ -616,7 +616,10 @@ retro_load_game(const struct retro_game_info *game)
     video_setblit(lr_blit);
     pc_reset_hard_init();
     /* 86Box's run control (runctl.c) sees retro_run as its CPU thread:
-       running, and its queued requests taken between milliseconds */
+       running, and its queued requests taken between milliseconds. The
+       frontend's thread is that thread, so a disk change from Disc Control
+       (sdl_cdrom.c's runctl_pause_wait) doesn't wait for another one */
+    is_cpu_thread = 1;
     runctl_thread_starting();
     runctl_thread_started();
 
