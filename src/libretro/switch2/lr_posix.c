@@ -31,3 +31,40 @@ timegm(struct tm *tm)
     const int64_t days = era * 146097 + doe - 719468;
     return (time_t) (days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
 }
+
+/* No processes, pipes or FIFOs there */
+#include <stdio.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <unistd.h>
+FILE *popen(const char *cmd, const char *mode) { (void) cmd; (void) mode; errno = ENOSYS; return 0; }
+int pclose(FILE *f) { (void) f; errno = ECHILD; return -1; }
+int pipe(int fds[2]) { (void) fds; errno = ENOSYS; return -1; }
+int mkfifo(const char *path, mode_t mode) { (void) path; (void) mode; errno = ENOSYS; return -1; }
+int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
+{ (void) pid; (void) path; (void) fa; (void) attr; (void) argv; (void) envp; return ENOSYS; }
+int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr, char *const argv[], char *const envp[])
+{ (void) pid; (void) file; (void) fa; (void) attr; (void) argv; (void) envp; return ENOSYS; }
+int pthread_setname_np(pthread_t t, const char *name) { (void) t; (void) name; return 0; }
+
+/* The few sysconf values 86Box asks for */
+long
+sysconf(int name)
+{
+    switch (name) {
+#ifdef _SC_NPROCESSORS_ONLN
+        case _SC_NPROCESSORS_ONLN:
+#endif
+#ifdef _SC_NPROCESSORS_CONF
+        case _SC_NPROCESSORS_CONF:
+#endif
+            return 4;
+#ifdef _SC_PAGESIZE
+        case _SC_PAGESIZE:
+            return 4096;
+#endif
+        default:
+            errno = EINVAL;
+            return -1;
+    }
+}
