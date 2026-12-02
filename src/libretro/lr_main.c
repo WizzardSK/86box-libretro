@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include <86box/86box.h>
+#include <86box/runctl.h>
 #include <86box/config.h>
 #include <86box/device.h>
 #include <86box/gameport.h>
@@ -614,7 +615,10 @@ retro_load_game(const struct retro_game_info *game)
 
     video_setblit(lr_blit);
     pc_reset_hard_init();
-    plat_pause(0);
+    /* 86Box's run control (runctl.c) sees retro_run as its CPU thread:
+       running, and its queued requests taken between milliseconds */
+    runctl_thread_starting();
+    runctl_thread_started();
 
     ms_owed         = 0.0;
     ms_since_onesec = 0;
@@ -637,6 +641,9 @@ retro_unload_game(void)
     if (!game_loaded)
         return;
     game_loaded = false;
+    /* as 86Box's CPU thread ends: queued requests run, the state is stopped */
+    runctl_request_stop();
+    runctl_thread_exiting();
     pc_close(NULL);
 }
 
@@ -712,6 +719,7 @@ retro_run(void)
         while (ms_owed >= 1.0) {
             ms_owed -= 1.0;
             pc_run();
+            runctl_thread_safe_point();
             if (++ms_since_onesec >= 1000) {
                 ms_since_onesec = 0;
                 pc_onesec();
