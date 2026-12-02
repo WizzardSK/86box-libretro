@@ -30,7 +30,7 @@ jobs:
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON \
               -DCMAKE_PREFIX_PATH=/src/deps -DCMAKE_FIND_ROOT_PATH=/src/deps \
-              -DLIBRETRO=ON -DSWITCH2=ON -DRELEASE=ON -DDYNAREC=OFF > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
+              -DLIBRETRO=ON -DRELEASE=ON -DDYNAREC=OFF > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
             ninja -C build -k 0 86Box > make.log 2>&1; rc=$?
             tail -1 make.log | cut -c1-200; grep -c "^FAILED" make.log
             grep -E "error:" make.log | sed "s|/src/||" | sort | uniq -c | sort -rn | cut -c1-230 | head -150

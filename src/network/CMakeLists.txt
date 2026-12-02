@@ -52,8 +52,8 @@ if(ENABLE_VSERVER_RARP)
 endif()
 
 find_package(PkgConfig REQUIRED)
-if(SWITCH2)
-    # Switch 2 (libounce): no glib for SLiRP; the NAT network is left out
+if(NINTENDO_SWITCH2)
+    # Switch 2 (libounce, NINTENDO_SWITCH2 from its toolchain file): no glib for SLiRP; the NAT network is left out
     # (src/libretro/switch2/lr_noslirp.c), the cards work without a host
     list(REMOVE_ITEM net_sources net_slirp.c net_slirp_dhcp.c net_slirp_rarp.c)
 elseif(LIBRETRO)
@@ -134,7 +134,7 @@ if (UNIX AND NOT APPLE) # Support for TAP on Linux and BSD, supposedly.
 endif()
 
 add_library(net OBJECT ${net_sources})
-if(LIBRETRO AND NOT SWITCH2)
+if(LIBRETRO AND NOT NINTENDO_SWITCH2)
     # <slirp/libslirp.h> from the bundled copy
     target_link_libraries(net PRIVATE slirp_bundled)
 endif()
