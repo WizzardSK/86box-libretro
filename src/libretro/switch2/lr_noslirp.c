@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/timer.h>
 #include <86box/network.h>
 
 int slirp_card_num = 2;

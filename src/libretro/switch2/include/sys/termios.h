@@ -73,6 +73,8 @@ struct termios {
 #define B921600 0010007
 
 #define TCSANOW 0
+#define TCSADRAIN 1
+#define TCSAFLUSH 2
 #define TCIOFLUSH 2
 
 #ifndef TIOCMGET
@@ -86,12 +88,26 @@ struct termios {
 #define TIOCM_RI 0x080
 #define TIOCM_DSR 0x100
 #endif
+#ifndef TIOCM_CAR
+#define TIOCM_CAR TIOCM_CD
+#define TIOCM_RNG TIOCM_RI
+#endif
+#ifndef TIOCSBRK
+#define TIOCSBRK 0x5427
+#define TIOCCBRK 0x5428
+#endif
 
 int tcgetattr(int fd, struct termios* t);
 int tcsetattr(int fd, int action, const struct termios* t);
 int tcflush(int fd, int queue);
 int cfsetispeed(struct termios* t, speed_t speed);
 int cfsetospeed(struct termios* t, speed_t speed);
+void cfmakeraw(struct termios* t);
+/* no pseudo terminals either (stdlib.h has these elsewhere) */
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
+char* ptsname(int fd);
 
 #ifdef __cplusplus
 }

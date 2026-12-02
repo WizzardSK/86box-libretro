@@ -190,6 +190,10 @@ if(NINTENDO_SWITCH2)
     include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/switch2/include)
     # __SWITCH2__ as switch2vars.sh has it in CPPFLAGS, which CMake does not read
     add_compile_definitions(_GNU_SOURCE __SWITCH2__)
+    # AF_INET and friends, which glibc brings in through other headers
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:SHELL:-include sys/socket.h>")
+    # newlib declares no timegm (src/libretro/switch2/lr_posix.c has one)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/switch2/include/lr_switch2.h>")
 endif()
 option(QT           "Use the Qt-based user interface"                            ON)
 option(SDL2         "Use SDL2 instead of SDL3"                                   OFF)
