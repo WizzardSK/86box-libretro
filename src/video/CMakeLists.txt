@@ -21,11 +21,16 @@ add_library(vid OBJECT
     video.c
     vid_table.c
 
+    # PowerVR PCX1/PCX2 add-on
+    vid_powervr_pcx.c
+    vid_powervr_pcx_render.c
+
     # RAMDAC (Should this be its own library?)
     ramdac/vid_ramdac_ati68860.c
     ramdac/vid_ramdac_ati68875.c 
     ramdac/vid_ramdac_att20c49x.c
     ramdac/vid_ramdac_att2xc498.c
+    ramdac/vid_ramdac_bt473.c
     ramdac/vid_ramdac_bt48x.c 
     ramdac/vid_ramdac_bt481.c 
     ramdac/vid_ramdac_ibm_rgb528.c
@@ -41,6 +46,7 @@ add_library(vid OBJECT
     clockgen/vid_clockgen_av9194.c 
     clockgen/vid_clockgen_ch9201.c
     clockgen/vid_clockgen_ch9204.c 
+    clockgen/vid_clockgen_icd2042.c
     clockgen/vid_clockgen_icd2047.c
     clockgen/vid_clockgen_icd2061.c
     clockgen/vid_clockgen_ics1494.c 
@@ -72,8 +78,11 @@ add_library(vid OBJECT
 
     # PCjr/PC JX/Tandy
     vid_pcjr.c
+    vid_pcjr_comp.c
     vid_pcjx.c
-    vid_tandy.c
+    vid_tandy1k.c
+    vid_tandy2k.c
+    vid_tandy_vis.c
 
     # Hercules
     vid_mda.c
@@ -85,10 +94,15 @@ add_library(vid OBJECT
     vid_3270pc.c
     vid_genius.c
     vid_sigma.c
+    vid_vaxmate.c
 
     # PGC / IM1024 / WY700 high-resolution
     vid_pgc.c
     vid_im1024.c
+    # NEC PC-9801 dual GDC / GRCG / EGC
+    vid_upd7220.c
+    vid_pc98_core.c
+    vid_pc98.c
     vid_wy700.c
 
     # EGA
@@ -99,6 +113,9 @@ add_library(vid OBJECT
     # (Real IBM) VGA 
     vid_vga.c
     vid_mcga.c
+
+    # Hercules Graphics Station GB1024 (TMS34010 + 82706 VGA)
+    vid_gb1024.c
 
     # Super VGA core
     vid_svga.c
@@ -120,6 +137,8 @@ add_library(vid OBJECT
     vid_ati_mach64.c
     vid_ati_mach64_accel.c
     vid_ati_mach64_3d.c
+    vid_ati_mach64_ragepro.c
+    vid_ati_mach64_idct.c
     vid_ati_rage128.c
     vid_ati_rage128_vga.c
     vid_ati_rage128_display.c
@@ -128,6 +147,8 @@ add_library(vid OBJECT
     vid_ati_rage128_pm4.c
     vid_ati_rage128_3d.c
     vid_ati_rage128_mpeg.c
+    vid_ati_rage128_i2c.c
+    vid_ati_rage128_bm.c
     vid_ati_rage128_raster.c
     vid_ati_rage128_mem.c
     vid_ati_rage128_jit.c
@@ -137,10 +158,14 @@ add_library(vid OBJECT
     vid_ati_rage128_maxx.c
 
     # Chips & Technologies
+    vid_chips_45x.c
     vid_chips_69000.c
 
     # Cirrus Logic
     vid_cl54xx.c
+
+    # Compaq QVision
+    vid_compaq_qvision.c
 
     # Tseng Labs
     vid_et3000.c
@@ -154,6 +179,7 @@ add_library(vid OBJECT
     # Paradise
     vid_paradise.c
     vid_wd90c31.c
+    vid_wd90c33.c
     vid_rtg310x.c
     vid_f82c425.c
     vid_ti_cf62011.c
@@ -165,20 +191,32 @@ add_library(vid OBJECT
     # S3 Graphics
     vid_s3.c 
     vid_s3_virge.c
+    vid_s3_savage.c
+    vid_s3_savage_engine.c
+    vid_s3_savage_3d.c
+    vid_s3_savage_legacy.c
+
+    # Weitek
+    vid_p9100.c
+
+    # Texas Instruments TMS34010 (TIGA)
+    vid_tms34010.c
+    vid_tms34010_ops.c
 
     # SiS
     vid_sis6306.c
 
     # Matrox
     vid_mga.c
+    vid_mga_athena.c
 
     # NVidia (pending)
     nv/nv_rivatimer.c
 
     # Generic
     vid_bochs_vbe.c
+    vid_cyrix_gxm.c
     vid_hd44780.c
-    vid_tandy_vis.c
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -187,6 +225,12 @@ endif()
 
 if(G100)
     target_compile_definitions(vid PRIVATE USE_G100)
+endif()
+
+# PowerVR PCX: chip, revision, interrupt-ack, render-time and debug settings
+# for testing against hardware; ordinary builds use the measured m3D values.
+if(POWERVR_PCX_DEV)
+    target_compile_definitions(vid PRIVATE USE_POWERVR_PCX_DEV)
 endif()
 
 if(XL24)
@@ -208,6 +252,8 @@ if(ENABLE_RAGE128_LOG)
         vid_ati_rage128_pm4.c
         vid_ati_rage128_3d.c
         vid_ati_rage128_mpeg.c
+        vid_ati_rage128_i2c.c
+        vid_ati_rage128_bm.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -233,6 +279,8 @@ if(NOT MSVC)
         vid_ati_rage128_pm4.c
         vid_ati_rage128_3d.c
         vid_ati_rage128_mpeg.c
+        vid_ati_rage128_i2c.c
+        vid_ati_rage128_bm.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -281,4 +329,24 @@ add_library(voodoo OBJECT
 
 if(NOT MSVC AND (ARCH STREQUAL "i386" OR ARCH STREQUAL "x86_64"))
     target_compile_options(voodoo PRIVATE "-msse2")
+endif()
+
+# ---------------------------------------------------------------
+# Shared Vérité core and experimental PCI cards.
+option(RDV2X_FOUNDATION "Compile the shared Rendition Vérité research core" ON)
+if(RDV2X_FOUNDATION)
+    include(rendition/v2x00/86box_sources.cmake)
+    option(RDV2X_REGISTER_RESEARCH_CARDS "Register Rendition Vérité PCI cards" ON)
+    if(RDV2X_REGISTER_RESEARCH_CARDS)
+        target_compile_definitions(vid PRIVATE RDV2X_RESEARCH_CARD)
+        if(QT AND RDV2X_DEBUG_MENU)
+            target_compile_definitions(vid PRIVATE RDV2X_DEBUG_MENU)
+        endif()
+        # Native video has its own CRTC now; the former compatibility-only
+        # VGA mux fallback is obsolete. Preserve guest-visible hardware mode.
+        option(RDV2X_TRACE_LEGACY_VGA "Trace Vérité legacy VGA BIOS port programming" OFF)
+        if(RDV2X_TRACE_LEGACY_VGA)
+            target_compile_definitions(vid PRIVATE RDV86_TRACE_LEGACY_VGA)
+        endif()
+    endif()
 endif()

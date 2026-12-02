@@ -12,6 +12,7 @@
  *          Miran Grca, <mgrca8@gmail.com>
  *          Fred N. van Kempen, <decwiz@yahoo.com>
  *          Jasmine Iwanek, <jriwanek@gmail.com>
+ *          Marcos Alves
  *
  *          Copyright 2008-2020 Sarah Walker.
  *          Copyright 2016-2020 Miran Grca.
@@ -19,7 +20,8 @@
  *          Copyright 2021      Laci bá'
  *          Copyright 2021      dob205
  *          Copyright 2021      Andreas J. Reichel.
- *          Copyright 2021-2025 Jasmine Iwanek.
+ *          Copyright 2021-2026 Jasmine Iwanek.
+ *          Copyright 2026      Marcos Alves.
  */
 #include <inttypes.h>
 #include <stdarg.h>
@@ -37,13 +39,13 @@
 #endif
 #ifdef __APPLE__
 #    include <string.h>
-#    include <dispatch/dispatch.h>
 #    ifdef __aarch64__
 #        include <pthread.h>
 #    endif
 #endif
 
 #define HAVE_STDARG_H
+#define PCLOG_IMPLEMENTATION
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/mem.h>
@@ -61,6 +63,7 @@
 #include <86box/random.h>
 #include <86box/nvr.h>
 #include <86box/machine.h>
+#include <86box/weitek.h>
 #include <86box/bugger.h>
 #include <86box/postcard.h>
 #include <86box/unittester.h>
@@ -71,6 +74,7 @@
 #include <86box/isamem.h>
 #include <86box/isarom.h>
 #include <86box/isartc.h>
+#include <86box/pcmcia.h>
 #include <86box/lpt.h>
 #include <86box/serial.h>
 #include <86box/keyboard.h>
@@ -90,10 +94,12 @@
 #include <86box/rdisk.h>
 #include <86box/mo.h>
 #include <86box/scsi_tape.h>
+#include <86box/md.h>
 #include <86box/scsi_disk.h>
 #include <86box/thread.h>
 #include <86box/network.h>
 #include <86box/sound.h>
+#include <86box/usb.h>
 #include <86box/midi.h>
 #include <86box/video.h>
 #include <86box/ui.h>
@@ -102,6 +108,7 @@
 #include <86box/plat_dir.h>
 #include <86box/version.h>
 #include <86box/gdbstub.h>
+#include <86box/debugger.h>
 #include <86box/automation.h>
 #include <86box/pc_block.h>
 #ifdef USE_AUTOMATION
@@ -109,10 +116,11 @@
 #else
 #    define AUTOMATION_ACTIVE 0
 #endif
-#include <86box/machine_status.h>
+#include <86box/indicator.h>
 #include <86box/acpi.h>
 #include <86box/nv/vid_nv_rivatimer.h>
 #include <86box/vfio.h>
+#include <86box/runctl.h>
 
 /* Stuff that used to be globally declared in plat.h but is now extern there
    and declared here instead. */
@@ -128,6 +136,8 @@ int tracing_on = 0;
 /* Commandline options. */
 int dump_on_exit        = 0; /* (O) dump regs on exit */
 int start_in_fullscreen = 0; /* (O) start in fullscreen */
+int start_fast_forward  = 0; /* (O) start in fast forward mode */
+int start_paused        = 0; /* (O) start paused */
 #ifdef _WIN32
 int force_debug = 0; /* (O) force debug output */
 #endif
@@ -158,6 +168,7 @@ int      auto_dialog_paused                     = 0;
 int      window_remember;
 int      vid_resize;                                              /* (C) allow resizing */
 int      invert_display                         = 0;              /* (C) invert the display */
+int      disable_doubling                       = 0;              /* (C) disable pixel and line doubling */
 int      suppress_overscan                      = 0;              /* (C) suppress overscans */
 int      lang_id                                = 0;              /* (G) language id */
 int      scale                                  = 0;              /* (C) screen scale factor */
@@ -187,12 +198,12 @@ int      isarom_type[ISAROM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable 
 int      isartc_type                            = 0;              /* (C) enable ISA RTC card */
 int      gfxcard[GFXCARD_MAX]                   = { 0, 0 };       /* (C) graphics/video card */
 int      show_second_monitors                   = 1;              /* (C) show non-primary monitors */
-int      sound_is_float                         = 1;              /* (C) sound uses FP values */
 char     sound_input_dev_name[512]              = { 0 };          /* (C) name of sound input device  */
 int      sound_input_enabled                    = 0;              /* (C) enable sound input  */
 int      sound_sample_rate                      = FREQ_48000;     /* (C) sound output sample rate */
 int      sb_input_rate                          = FREQ_44100;     /* (C) SB16/AWE32 hardware sample rate */
 int      voodoo_enabled                         = 0;              /* (C) video option */
+int      powervr_enabled                        = 0;              /* (C) video option */
 int      ibm8514_standalone_enabled             = 0;              /* (C) video option */
 int      xga_standalone_enabled                 = 0;              /* (C) video option */
 int      da2_standalone_enabled                 = 0;              /* (C) video option */
@@ -204,6 +215,9 @@ int      cpu                                    = 0;              /* (C) cpu typ
 int      fpu_type                               = 0;              /* (C) fpu type */
 int      fpu_softfloat                          = 0;              /* (C) fpu uses softfloat */
 int      time_sync                              = 0;              /* (C) enable time sync */
+int      time_offset_years                      = 0;              /* (C) year offset for time sync */
+int      time_fixed_year                        = 0;              /* (C) fixed year for time sync (0 = none) */
+int      time_keep_date                         = 0;              /* (C) time sync keeps the guest's own date */
 int      confirm_reset                          = 1;              /* (G) enable reset confirmation */
 int      confirm_exit                           = 1;              /* (G) enable exit confirmation */
 int      confirm_save                           = 1;              /* (G) enable save confirmation */
@@ -218,6 +232,8 @@ int      do_auto_pause                          = 0;              /* (G) Auto-pa
                                                                          loss */
 int      do_auto_dialog_pause                   = 0;              /* (G) Auto-pause the emulator on dialog boxes */
 int      force_constant_mouse                   = 0;              /* (C) Force constant updating of the mouse */
+int      pause_on_sleep                         = 1;              /* (C) Pause the emulator while the guest
+                                                                         is in an ACPI sleeping state */
 int      hook_enabled                           = 1;              /* (C) Keyboard hook is enabled */
 int      test_mode                              = 0;              /* (C) Test mode */
 char     uuid[MAX_UUID_LEN]                     = { '\0' };       /* (C) UUID or machine identifier */
@@ -226,8 +242,12 @@ int      jumpered_internal_ecp_dma              = 0;              /* (C) Jumpere
 int      inhibit_multimedia_keys;                                 /* (G) Inhibit multimedia keys on Windows. */
 int      force_10ms;                                              /* (C) Force 10ms CPU frame intervals. */
 int      vmm_disabled                           = 0;              /* (G) disable built-in manager */
-int      discord_presence                       = 0;              /* (G) Discord status: off, name and hardware, hardware only, no details */
+int      vmm_discord_presence                   = 0;              /* (G) Discord status: off, name and hardware, hardware only, no details */
 char     vmm_path_cfg[1024]                     = { '\0' };       /* (G) VMs path (unless -E is used)*/
+int      vmm_update_check                       = 1;              /* (G) check for updates when the manager starts */
+int      vmm_regex_search                       = 0;              /* (G) search the manager with regular expressions */
+int      vmm_window_remember                    = 0;              /* (G) remember the manager's window size and position */
+int      vmm_delete_to_trash                    = 0;              /* (G) delete machines to the trash */
 
 int      other_ide_present = 0;                                   /* IDE controllers from non-IDE cards are
                                                                      present */
@@ -247,7 +267,8 @@ vfio_device_conf_t vfio_device_conf[VFIO_DEVICE_MAX] = { 0 };    /* (C) VFIO pas
 
 double   video_gl_input_scale = 1.0;                              /* (C) OpenGL 3.x input scale */
 int      video_gl_input_scale_mode = FULLSCR_SCALE_FULL;          /* (C) OpenGL 3.x input stretch mode */
-int      color_scheme = 0;                                        /* (C) Color scheme of UI (Windows-only) */
+int      color_scheme = 0;                                        /* (C) Color scheme of UI */
+char     ui_style[64] = { 0 };                                    /* (C) Qt style of UI, empty for the default */
 int      fdd_sounds_enabled = 1;                                  /* (C) Floppy drive sounds enabled */
 int      is_new_808x = 0;                                         /* (C) Use the new 808x code. */
 
@@ -352,11 +373,6 @@ int  start_vmm = 1;
 /* Statistics. */
 extern int mmuflush;
 
-/* emulator % */
-int fps;
-int framecount;
-static uint32_t fps_sample_elapsed_ms = 1000;
-
 extern int output;
 int        atfullspeed;
 
@@ -373,7 +389,6 @@ int   scrnsz_x = SCREEN_RES_X; /* current screen size, X */
 int   scrnsz_y = SCREEN_RES_Y; /* current screen size, Y */
 #endif
 int config_changed; /* config has changed */
-int title_update;
 int framecountx        = 0;
 static pc_block_t pc_block; /* pc_run()'s carry from block to block */
 int hard_reset_pending = 0;
@@ -386,8 +401,6 @@ int efscrnsz_y = SCREEN_RES_Y;
 
 __thread int is_cpu_thread = 0;
 
-static ATOMIC_INT do_pause_ack = 0;
-static ATOMIC_INT pause_ack = 0;
 
 #define LOG_SIZE_BUFFER 8192            /* Log size buffer */
 
@@ -447,6 +460,7 @@ pclog_ex(UNUSED(const char *fmt), UNUSED(va_list ap))
         seen = 0;
         strcpy(buff, temp);
         fprintf(stdlog, "%s", temp);
+        automation_log_text(temp, 0);
         if (pclog_hook)
             pclog_hook(temp);
     }
@@ -498,6 +512,7 @@ always_log(const char *fmt, ...)
 
     vsprintf(temp, fmt, ap);
     fprintf(stdlog, "%s", temp);
+    automation_log_text(temp, 0);
     if (pclog_hook)
         pclog_hook(temp);
     fflush(stdlog);
@@ -531,6 +546,7 @@ fatal(const char *fmt, ...)
 
     /* Re-add the newline into the log. */
     fprintf(stdlog, "%s\n", temp);
+    automation_log_text(temp, 1);
     fflush(stdlog);
     va_end(ap);
 
@@ -540,12 +556,12 @@ fatal(const char *fmt, ...)
     dumpregs(1);
 #endif
 
-    do_pause(2);
+    runctl_pause(RUN_PAUSE_FATAL);
 
     /* A connected automation client would wait forever on a machine that has
-       stopped, behind a dialog it can't answer: close its connection now, so
-       it knows. The message is in the log. */
-    automation_close();
+       stopped, behind a dialog it can't answer: send it the message and close
+       its connection now, so it knows. */
+    automation_fatal(temp);
 
     ui_msgbox(MBX_ERROR | MBX_FATAL, temp);
 
@@ -582,6 +598,7 @@ fatal_ex(const char *fmt, va_list ap)
 
     /* Re-add the newline into the log. */
     fprintf(stdlog, "%s\n", temp);
+    automation_log_text(temp, 1);
     fflush(stdlog);
 
     nvr_save();
@@ -590,12 +607,12 @@ fatal_ex(const char *fmt, va_list ap)
     dumpregs(1);
 #endif
 
-    do_pause(2);
+    runctl_pause(RUN_PAUSE_FATAL);
 
     /* A connected automation client would wait forever on a machine that has
-       stopped, behind a dialog it can't answer: close its connection now, so
-       it knows. The message is in the log. */
-    automation_close();
+       stopped, behind a dialog it can't answer: send it the message and close
+       its connection now, so it knows. */
+    automation_fatal(temp);
 
     ui_msgbox(MBX_ERROR | MBX_FATAL, temp);
 
@@ -633,12 +650,13 @@ warning(const char *fmt, ...)
 
     /* Re-add the newline into the log. */
     fprintf(stdlog, "%s\n", temp);
+    automation_log_text(temp, 1);
     if (pclog_hook)
         pclog_hook(temp);
     fflush(stdlog);
     va_end(ap);
 
-    do_pause(2);
+    runctl_pause(RUN_PAUSE_MESSAGE);
 
     /* With an automation client, nobody may be there to dismiss the dialog,
        and while it's up the machine and the socket are stuck (headless, for
@@ -649,7 +667,7 @@ warning(const char *fmt, ...)
     fflush(stdlog);
     free(temp);
 
-    do_pause(0);
+    runctl_resume(RUN_PAUSE_MESSAGE);
 }
 
 void
@@ -676,9 +694,10 @@ warning_ex(const char *fmt, va_list ap)
 
     /* Re-add the newline into the log. */
     fprintf(stdlog, "%s\n", temp);
+    automation_log_text(temp, 1);
     fflush(stdlog);
 
-    do_pause(2);
+    runctl_pause(RUN_PAUSE_MESSAGE);
 
     /* With an automation client, nobody may be there to dismiss the dialog,
        and while it's up the machine and the socket are stuck (headless, for
@@ -689,7 +708,7 @@ warning_ex(const char *fmt, va_list ap)
     fflush(stdlog);
     free(temp);
 
-    do_pause(0);
+    runctl_resume(RUN_PAUSE_MESSAGE);
 }
 
 #ifdef ENABLE_PC_LOG
@@ -790,11 +809,15 @@ pc_show_usage(void)
             "--automation endpoint\t\t- listen for automation commands: unix:path or\n"
             "\t\t\t\t   tcp:[host:]port (bare value: a path, or a port on Windows)\n"
             "--automation-hold\t\t- start with the machine held for automation\n"
+            "--automation-seed n\t\t- make the emulator's random numbers repeatable\n"
+            "\t\t\t\t  (generated MACs, floppy weak bits) from seed 'n'\n"
             "--automation-token-file path\t- TCP: write the access token to 'path'\n"
             "--automation-allow-remote\t- TCP: allow a non-loopback listen address\n"
             "--automation-insecure\t\t- TCP: accept clients without a token (any local process,\n"
             "\t\t\t\t  or with --automation-allow-remote anyone, controls the machine)\n"
 #endif
+            "--fast-forward\t\t- start with fast forward enabled\n"
+            "--paused\t\t\t- start with the machine paused\n"
             "-A or --assetpath path\t\t- set 'path' to be asset path\n"
 #ifdef SHOW_EXTRA_PARAMS
             "-C or --config path\t\t- set 'path' to be config file\n"
@@ -876,6 +899,7 @@ pc_init(int argc, char *argv[])
     char            *global = NULL;
     char            *p;
     char             temp[2048];
+    char             vm_path[1024];
     char            *fn[FDD_NUM] = { NULL };
     int              window_x_1 = 0;
     int              window_y_1 = 0;
@@ -990,6 +1014,12 @@ usage:
             snprintf(automation_path, sizeof(automation_path), "%s", argv[++c]);
         } else if (!strcasecmp(argv[c], "--automation-hold")) {
             automation_start_held = 1;
+        } else if (!strcasecmp(argv[c], "--automation-seed")) {
+            if ((c + 1) == argc)
+                goto usage;
+
+            automation_seed     = (uint32_t) strtoul(argv[++c], NULL, 0);
+            automation_seed_set = 1;
         } else if (!strcasecmp(argv[c], "--automation-token-file")) {
             if ((c + 1) == argc)
                 goto usage;
@@ -1000,6 +1030,10 @@ usage:
         } else if (!strcasecmp(argv[c], "--automation-insecure")) {
             automation_insecure = 1;
 #endif
+        } else if (!strcasecmp(argv[c], "--fast-forward")) {
+            start_fast_forward = 1;
+        } else if (!strcasecmp(argv[c], "--paused")) {
+            start_paused = 1;
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
             start_in_fullscreen = 1;
         } else if (!strcasecmp(argv[c], "--logfile") || !strcasecmp(argv[c], "-L")) {
@@ -1205,8 +1239,57 @@ usage:
             plat_dir_create(usr_path);
     }
 
+    /* The VM path given with --vmpath, if any. */
+    strcpy(vm_path, usr_path);
+
+    /* Grab the name of the configuration file. */
+    if (cfg == NULL)
+        cfg = CONFIG_FILE;
+
+    /*
+     * If the configuration file name has (part of)
+     * a pathname, consider that to be part of the
+     * actual working directory.
+     *
+     * This can happen when people load a config
+     * file using the UI, for example.
+     */
+    p = path_get_filename(cfg);
+    if (cfg != p) {
+        /*
+         * OK, the configuration file name has a
+         * path component. Separate the two, and
+         * add the path component to the cfg path.
+         */
+        *(p - 1) = '\0';
+
+        /*
+         * If this is an absolute path, keep it, as
+         * there is probably have a reason to do so.
+         * Otherwise, assume the pathname given is
+         * relative to whatever the usr_path is.
+         */
+        if (path_abs(cfg))
+            strcpy(usr_path, cfg);
+        else
+            strcat(usr_path, cfg);
+    }
+
+    /* Make sure we have a trailing backslash. */
+    path_slash(usr_path);
+
+    /* At this point, we can safely create the full path name. */
+    path_append_filename(cfg_path, usr_path, p);
+
+    /*
+     * Without --vmpath, the VM-local ROM and asset paths
+     * are in the directory of the configuration file.
+     */
+    if (ppath == NULL)
+        strcpy(vm_path, usr_path);
+
     // Add the VM-local ROM path.
-    path_append_filename(temp, usr_path, "roms");
+    path_append_filename(temp, vm_path, "roms");
     rom_add_path(temp);
 
     // Add the standard ROM path in the same directory as the executable.
@@ -1216,7 +1299,7 @@ usage:
     plat_init_rom_paths();
 
     // Add the VM-local asset path.
-    path_append_filename(temp, usr_path, "assets");
+    path_append_filename(temp, vm_path, "assets");
     asset_add_path(temp);
 
     // Add the standard asset path in the same directory as the executable.
@@ -1302,48 +1385,11 @@ usage:
     } else
         asset_path[0] = '\0';
 
-    /* Grab the name of the configuration file. */
-    if (cfg == NULL)
-        cfg = CONFIG_FILE;
-
-    /*
-     * If the configuration file name has (part of)
-     * a pathname, consider that to be part of the
-     * actual working directory.
-     *
-     * This can happen when people load a config
-     * file using the UI, for example.
-     */
-    p = path_get_filename(cfg);
-    if (cfg != p) {
-        /*
-         * OK, the configuration file name has a
-         * path component. Separate the two, and
-         * add the path component to the cfg path.
-         */
-        *(p - 1) = '\0';
-
-        /*
-         * If this is an absolute path, keep it, as
-         * there is probably have a reason to do so.
-         * Otherwise, assume the pathname given is
-         * relative to whatever the usr_path is.
-         */
-        if (path_abs(cfg))
-            strcpy(usr_path, cfg);
-        else
-            strcat(usr_path, cfg);
-    }
-
     /* Make sure we have a trailing backslash. */
-    path_slash(usr_path);
     if (rom_path[0] != '\0')
         path_slash(rom_path);
     if (asset_path[0] != '\0')
         path_slash(asset_path);
-
-    /* At this point, we can safely create the full path name. */
-    path_append_filename(cfg_path, usr_path, p);
 
     /* Build the global configuration file path. */
     if (global == NULL) {
@@ -1459,6 +1505,13 @@ usage:
             pclog("# Asset path: %s\n", cur_asset_path->path);
         }
 
+        /* Set before the CPU thread exists, so they apply from the first quantum;
+           the frontends pick the state up from runctl when the thread starts. */
+        if (start_fast_forward)
+            runctl_set_mode(RUN_MODE_FAST);
+        if (start_paused)
+            runctl_pause(RUN_PAUSE_USER);
+
         /*
          * We are about to read the configuration file, which MAY
          * put data into global variables (the hard- and floppy
@@ -1472,6 +1525,7 @@ usage:
         rdisk_global_init();
         mo_global_init();
         tape_global_init();
+        md_global_init();
 
         /*
            Set the ID of all the floppy drives so their configuration
@@ -1490,9 +1544,6 @@ usage:
          */
         if (!config_load())
             return 0;
-
-        /* To save the global key binds. */
-        config_save_global();
 
         /*
            Clear the CMOS and/or BIOS flash file, if we were started with
@@ -1665,9 +1716,26 @@ pc_init_modules(void)
         }
     }
 
+    /* A card that cannot drive a second monitor must not be initialised in a secondary
+       slot, even when an older configuration file still names one. */
+    for (uint8_t i = 1; i < GFXCARD_MAX; i++) {
+        if ((gfxcard[i] == VID_NONE) || (gfxcard[i] == VID_INTERNAL) || (gfxcard[i] == VID_EXTERNAL))
+            continue;
+        if (!video_card_is_secondary(machine, gfxcard[0], gfxcard[i])) {
+            memset(tempc, 0, sizeof(tempc));
+            device_get_name(video_card_getdevice(gfxcard[i]), 0, tempc);
+            pclog("Video card #%i \"%s\" cannot drive a secondary display, disabling it.\n", i + 1, tempc);
+            gfxcard[i] = VID_NONE;
+        }
+    }
+
     atfullspeed = 0;
 
     random_init();
+#ifdef USE_AUTOMATION
+    if (automation_seed_set)
+        random_seed(automation_seed);
+#endif
 
     mem_init();
 
@@ -1706,7 +1774,7 @@ pc_init_modules(void)
 
     video_reset_close();
 
-    machine_status_init();
+    indicator_init();
 
     serial_set_next_inst(0);
 
@@ -1869,10 +1937,11 @@ pc_reset_hard_close(void)
     mo_close();
 
     tape_close();
+    md_close();
 
     scsi_disk_close();
 
-    closeal();
+    sound_output_close();
 
     video_reset_close();
 
@@ -1942,6 +2011,11 @@ pc_reset_hard_init(void)
      * that will be a call to device_reset_all() later !
      */
 
+    /* The PCI USB card, then the USB hub, so that both exist before any
+       other USB device attaches. */
+    usb_card_reset();
+    usb_hub_reset();
+
     /* Reset and reconfigure the Sound Card layer. */
     sound_card_reset();
 
@@ -1950,13 +2024,16 @@ pc_reset_hard_init(void)
     lpt_standalone_init();
     lpt_devices_init();
 
-    /* Reset and reconfigure the serial ports. */
-    /* note: SLIP COM side has to be initialized before the network side */
+    /* Reset the UARTs first. SLIP COM hardware needs its UART before the
+       network side, while char API modem backends attach after network cards
+       so their SLiRP ranges follow the ordinary network-card allocations. */
     serial_standalone_init();
-    serial_devices_init();
 
     /* Reset and reconfigure the Network Card layer. */
     network_reset();
+
+    /* Attach configured COM character devices after the network cards. */
+    serial_devices_init();
 
     /* Reset and reconfigure the MCA memory expansion boards. */
     mcamem_reset();
@@ -1965,6 +2042,11 @@ pc_reset_hard_init(void)
      * Reset the mouse, this will attach it to any port needed.
      */
     mouse_reset();
+
+    /* The USB keyboard goes on here, after the USB controller exists;
+       keyboard_add_device() skips it. */
+    if (keyboard_type == KEYBOARD_TYPE_USB)
+        device_add(&keyboard_usb_device);
 
     /* Reset the Hard Disk Controller module. */
     hdc_reset();
@@ -1978,6 +2060,8 @@ pc_reset_hard_init(void)
 
     /* Reset and reconfigure the SCSI layer. */
     scsi_card_init();
+    usb_msd_hard_reset();
+    usb_flash_hard_reset();
 
     scsi_disk_hard_reset();
 
@@ -1989,6 +2073,7 @@ pc_reset_hard_init(void)
     mo_hard_reset();
 
     tape_hard_reset();
+    md_hard_reset();
 
     rdisk_hard_reset();
 
@@ -1998,6 +2083,14 @@ pc_reset_hard_init(void)
 
     /* Reset any ISA RTC cards. */
     isartc_reset();
+
+    if (weitek_fitted())
+        device_add(&weitek_3167_device);
+    else if (weitek_4167_fitted())
+        device_add(&weitek_4167_device);
+
+    /* The PC Card controller and its cards, if fitted. */
+    pcmcia_reset();
 
     /* Initialize the Voodoo cards here inorder to minimize
        the chances of the SCSI controller ending up on the bridge. */
@@ -2140,29 +2233,13 @@ pc_close(UNUSED(thread_t *ptr))
     mo_close();
 
     tape_close();
+    md_close();
 
     scsi_disk_close();
 
     gdbstub_close();
 
     automation_close();
-}
-
-#ifdef __APPLE__
-static void
-_ui_emu_status(void *s)
-{
-    ui_emu_status(*((int *) s));
-}
-#endif
-
-void
-ack_pause(void)
-{
-    if (ATOMIC_LOAD(do_pause_ack)) {
-        ATOMIC_STORE(do_pause_ack, 0);
-        ATOMIC_STORE(pause_ack, 1);
-    }
 }
 
 void
@@ -2172,9 +2249,16 @@ pc_run(void)
     if (hard_reset_pending) {
         hard_reset_pending = 0;
         ibm5140_power_hard_off();
+        debugger_reset_begin();
         pc_reset_hard_close();
         pc_reset_hard_init();
+        debugger_reset_end();
     }
+
+    /* USB devices the user plugged in or unplugged since the last block. It
+       runs here, between blocks and outside the blit lock, because a device
+       that finds no free port is named in a message box. */
+    usb_hotplug_process();
 
     /* Update the guest-CPU independent timer for devices with independent clock speed */
     rivatimer_update_all();
@@ -2182,12 +2266,18 @@ pc_run(void)
     /* Run a block of code: a millisecond (or ten) of the CPU's cycles, the
        remainder carried over (pc_block.h). */
     startblit();
-    cpu_exec(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
-    ack_pause();
+    /* In an ACPI sleeping state the CPU stays stopped and only the timers
+       run, until a wake event. */
+    if (acpi_sleeping && !debugger_stopped())
+        acpi_sleep_run(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
+    else
+        debugger_cpu_exec(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
+    runctl_thread_quantum_done(force_10ms ? 10000 : 1000);
 #ifdef USE_GDBSTUB /* avoid a KBC FIFO overflow when CPU emulation is stalled */
     if (gdbstub_step == GDBSTUB_EXEC) {
 #endif
-        if (!mouse_timed)
+        /* Likewise while the memory viewer holds the processor. */
+        if (!mouse_timed && !debugger_stopped())
             mouse_process();
 #ifdef USE_GDBSTUB /* avoid a KBC FIFO overflow when CPU emulation is stalled */
     }
@@ -2196,64 +2286,17 @@ pc_run(void)
     endblit();
 
     /* Done with this frame, update statistics. */
-    framecount++;
     if (++framecountx >= (force_10ms ? 100 : 1000)) {
         framecountx = 0;
         frames      = 0;
     }
-
-    if (title_update) {
-#ifdef __APPLE__
-        static
-#endif
-        int      speed_percent;
-        int      target_fps;
-        uint32_t elapsed_ms;
-        int64_t  numerator;
-
-        target_fps    = force_10ms ? 100 : 1000;
-        elapsed_ms    = fps_sample_elapsed_ms ? fps_sample_elapsed_ms : 1;
-
-#ifdef SCREENSHOT_MODE
-        if (force_10ms)
-            fps = ((fps + 2) / 5) * 5;
-        else
-            fps = ((fps + 20) / 50) * 50;
-#endif
-        /*
-         * Use real sample duration for title speed percent so delayed timer
-         * callbacks do not create false dip/rebound spikes in speed reporting.
-         */
-        numerator     = (int64_t) fps * 100000LL;
-        speed_percent = (int) ((numerator + ((int64_t) elapsed_ms * target_fps / 2)) /
-                               ((int64_t) elapsed_ms * target_fps));
-
-#ifdef __APPLE__
-        /* Needed due to modifying the UI on the non-main thread is a big no-no. */
-        dispatch_async_f(dispatch_get_main_queue(), &speed_percent, _ui_emu_status);
-#else
-        ui_emu_status(speed_percent);
-#endif
-        title_update = 0;
-    }
 }
 
-/* Handler for the 1-second timer to refresh the window title. */
+/* Handler for the 1-second timer: sample the emulation speed. */
 void
 pc_onesec(void)
 {
-    static uint32_t last_sample_ms = 0;
-    uint32_t        now_ms         = plat_get_ticks();
-
-    fps_sample_elapsed_ms = last_sample_ms ? (now_ms - last_sample_ms) : 1000;
-    if (!fps_sample_elapsed_ms)
-        fps_sample_elapsed_ms = 1;
-    last_sample_ms = now_ms;
-
-    fps        = framecount;
-    framecount = 0;
-
-    title_update = 1;
+    runctl_speed_update();
 }
 
 void
@@ -2402,21 +2445,6 @@ set_screen_size_natural(void)
         set_screen_size(monitors[i].mon_unscaled_size_x, monitors[i].mon_unscaled_size_y);
 }
 
-
-void
-do_pause(int p)
-{
-    int old_p = dopause;
-
-    if ((p == 1) && !old_p)
-        do_pause_ack = p;
-    dopause = !!p;
-    if ((p == 1) && !old_p) {
-        while (!ATOMIC_LOAD(pause_ack))
-            ;
-    }
-    ATOMIC_STORE(pause_ack, 0);
-}
 
 // Helper to find an accelerator key and return it's index in acc_keys
 int FindAccelerator(const char *name) {

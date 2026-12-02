@@ -17,11 +17,14 @@
 #include <QMessageBox>
 #include <QStringBuilder>
 #include <QLineEdit>
+#include <QSignalBlocker>
 
 #include <cstdint>
 
 extern "C" {
 #include <86box/86box.h>
+#include <86box/ini.h>
+#include <86box/config.h>
 #include <86box/device.h>
 #include <86box/machine.h>
 #include <86box/video.h>
@@ -41,6 +44,9 @@ extern "C" {
 #include "qt_util.hpp"
 #include "qt_defs.hpp"
 #include "qt_settingsinput.hpp"
+#ifdef RDV2X_HOST_VIDEO
+#    include "../video/rendition/v2x00/src/video_input/host_video.h"
+#endif
 
 SettingsDisplay::SettingsDisplay(QWidget *parent)
     : QWidget(parent)
@@ -54,6 +60,7 @@ SettingsDisplay::SettingsDisplay(QWidget *parent)
     for (uint8_t i = 0; i < GFXCARD_MAX; i++)
         gfxcard_cfg_changed[i]         = 0;
     voodoo_cfg_changed             = 0;
+    powervr_cfg_changed            = 0;
     ibm8514_cfg_changed            = 0;
     xga_cfg_changed                = 0;
     ps55da2_cfg_changed            = 0;
@@ -88,6 +95,19 @@ SettingsDisplay::SettingsDisplay(QWidget *parent)
     ui->checkBoxContrast->setChecked(vid_cga_contrast);
 
     ui->checkBoxInverted->setChecked(invert_display);
+    ui->checkBoxNoDoubling->setChecked(disable_doubling);
+
+    ui->radioButtonDefault->setChecked(monitor_edid == 0);
+    ui->radioButtonCustom->setChecked(monitor_edid == 1);
+    ui->lineEditCustomEDID->setFileName(monitor_edid_path);
+    ui->lineEditCustomEDID->setEnabled(monitor_edid == 1);
+    previousEDIDPath = ui->lineEditCustomEDID->fileName();
+
+    ui->checkBoxVoodoo->setChecked(voodoo_enabled);
+    ui->checkBoxPowerVR->setChecked(powervr_enabled);
+    ui->checkBox8514->setChecked(ibm8514_standalone_enabled);
+    ui->checkBoxXga->setChecked(xga_standalone_enabled);
+    ui->checkBoxDa2->setChecked(da2_standalone_enabled);
 
     onCurrentMachineChanged(machine);
 }
@@ -111,6 +131,7 @@ SettingsDisplay::changed()
         has_changed  |= (gfxcard[1]                 != ui->comboBoxVideoSecondary->currentData().toInt());
 
     has_changed  |= (voodoo_enabled             != (ui->checkBoxVoodoo->isChecked() ? 1 : 0));
+    has_changed  |= (powervr_enabled            != (ui->checkBoxPowerVR->isChecked() ? 1 : 0));
     has_changed  |= (ibm8514_standalone_enabled != (ui->checkBox8514->isChecked() ? 1 : 0));
     has_changed  |= (xga_standalone_enabled     != (ui->checkBoxXga->isChecked() ? 1 : 0));
     has_changed  |= (da2_standalone_enabled     != (ui->checkBoxDa2->isChecked() ? 1 : 0));
@@ -121,6 +142,7 @@ SettingsDisplay::changed()
     for (uint8_t i = 0; i < GFXCARD_MAX; i++)
         has_changed  |= gfxcard_cfg_changed[i];
     has_changed  |= voodoo_cfg_changed;
+    has_changed  |= powervr_cfg_changed;
     has_changed  |= ibm8514_cfg_changed;
     has_changed  |= xga_cfg_changed;
     has_changed  |= ps55da2_cfg_changed;
@@ -132,9 +154,17 @@ SettingsDisplay::changed()
     soft_changed |= (vid_cga_contrast               != (ui->checkBoxContrast->isChecked() ? 1 : 0));
 
     soft_changed |= (invert_display                 != (ui->checkBoxInverted->isChecked() ? 1 : 0));
+    soft_changed |= (disable_doubling               != (ui->checkBoxNoDoubling->isChecked() ? 1 : 0));
 
-    return has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) :
-                         (soft_changed ? SETTINGS_CHANGED : 0);
+    int changed = has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) :
+                                (soft_changed ? SETTINGS_CHANGED : 0);
+#ifdef RDV2X_HOST_VIDEO
+    for (const auto &input : videoInput) {
+        if (input.staged != input.original)
+            changed |= SETTINGS_VIDEO_INPUT_CHANGED;
+    }
+#endif
+    return changed;
 }
 
 void
@@ -149,6 +179,11 @@ SettingsDisplay::save(int soft)
     vid_cga_contrast = ui->checkBoxContrast->isChecked() ? 1 : 0;
 
     invert_display = ui->checkBoxInverted->isChecked() ? 1 : 0;
+    disable_doubling = ui->checkBoxNoDoubling->isChecked() ? 1 : 0;
+
+#ifdef RDV2X_HOST_VIDEO
+    saveVideoInput(soft != 0);
+#endif
 
     if (soft)
         goto end;
@@ -166,6 +201,7 @@ SettingsDisplay::save(int soft)
 #endif
 
     voodoo_enabled             = ui->checkBoxVoodoo->isChecked() ? 1 : 0;
+    powervr_enabled            = ui->checkBoxPowerVR->isChecked() ? 1 : 0;
     ibm8514_standalone_enabled = ui->checkBox8514->isChecked() ? 1 : 0;
     xga_standalone_enabled     = ui->checkBoxXga->isChecked() ? 1 : 0;
     da2_standalone_enabled     = ui->checkBoxDa2->isChecked() ? 1 : 0;
@@ -235,17 +271,66 @@ SettingsDisplay::onCurrentMachineChanged(int machineId)
     ui->comboBoxVideo->setCurrentIndex(selectedRow);
     fillingVideo = false;
     on_comboBoxVideo_currentIndexChanged(ui->comboBoxVideo->currentIndex());
-    // TODO
-    for (uint8_t i = 1; i < GFXCARD_MAX; i++)
-        if (gfxcard[i] == 0)
-            ui->pushButtonConfigureVideoSecondary->setEnabled(false);
-
-    ui->radioButtonDefault->setChecked(monitor_edid == 0);
-    ui->radioButtonCustom->setChecked(monitor_edid == 1);
-    ui->lineEditCustomEDID->setFileName(monitor_edid_path);
-    ui->lineEditCustomEDID->setEnabled(monitor_edid == 1);
-    previousEDIDPath = ui->lineEditCustomEDID->fileName();
 }
+
+void
+SettingsDisplay::configureVideoDevice(const _device_ *device, int slot, int instance)
+{
+#ifdef RDV2X_HOST_VIDEO
+    if (rdv86_has_video_input(device)) {
+        auto &input = videoInput[slot];
+        if (input.device != device || input.instance != instance) {
+            input = {};
+            input.device = device;
+            input.instance = instance;
+            device_context_t context;
+            device_set_context(&context, device, instance);
+            for (const auto *name : { "vin_source_mode", "vin_standard" })
+                input.original.insert(QLatin1String(name), config_get_int(context.name, name, 0));
+            for (const auto *name : { "vin_file", "vin_url", "vin_ffmpeg" })
+                input.original.insert(QLatin1String(name), QString::fromUtf8(config_get_string(context.name, name, nullptr)));
+            input.staged = input.original;
+        }
+        gfxcard_cfg_changed[slot] |= DeviceConfig::ConfigureDevice(device, instance, Settings::settings, &input.staged);
+        return;
+    }
+#endif
+    gfxcard_cfg_changed[slot] |= DeviceConfig::ConfigureDevice(device, instance);
+}
+
+#ifdef RDV2X_HOST_VIDEO
+void
+SettingsDisplay::saveVideoInput(bool live)
+{
+    for (int slot = 0; slot < VIDEOCARD_MAX; ++slot) {
+        const auto &input = videoInput[slot];
+        if (!input.device || input.staged == input.original)
+            continue;
+
+        device_context_t context;
+        device_set_context(&context, input.device, input.instance);
+        for (const auto *name : { "vin_source_mode", "vin_standard" })
+            config_set_int(context.name, name, input.staged.value(QLatin1String(name)).toInt());
+        for (const auto *name : { "vin_file", "vin_url", "vin_ffmpeg" })
+            config_set_string(context.name, name, input.staged.value(QLatin1String(name)).toString().toUtf8().constData());
+
+        const int mode = input.staged.value(QStringLiteral("vin_source_mode")).toInt();
+        const auto sourceKey = QLatin1String(mode == 2 ? "vin_url" : "vin_file");
+        const auto ffmpegKey = QStringLiteral("vin_ffmpeg");
+        const auto standardKey = QStringLiteral("vin_standard");
+        const bool modeChanged = input.original.value(QStringLiteral("vin_source_mode")).toInt() != mode;
+        const bool standardChanged = input.original.value(standardKey) != input.staged.value(standardKey);
+        const bool sourceChanged = input.original.value(sourceKey) != input.staged.value(sourceKey) ||
+                                   input.original.value(ffmpegKey) != input.staged.value(ffmpegKey);
+        if (live && (modeChanged || standardChanged || (mode != 0 && sourceChanged))) {
+            // MainWindow parks the CPU for the lifetime of the settings dialog.
+            rdv86_video_input_apply(input.device, input.instance, mode, input.staged.value(sourceKey).toString().toUtf8().constData(),
+                                   input.staged.value(ffmpegKey).toString().toUtf8().constData(),
+                                   input.staged.value(standardKey).toInt() == 1);
+        }
+    }
+}
+#endif
 
 void
 SettingsDisplay::on_pushButtonConfigureVideo_clicked()
@@ -254,15 +339,27 @@ SettingsDisplay::on_pushButtonConfigureVideo_clicked()
     auto *device    = video_card_getdevice(videoCard);
     if (videoCard == VID_INTERNAL) {
         device = machine_get_vid_device(machineId);
-        gfxcard_cfg_changed[0] |= DeviceConfig::ConfigureDevice(device);
+        configureVideoDevice(device, 0, 0);
     } else
-        gfxcard_cfg_changed[0] |= DeviceConfig::ConfigureDevice(device, 1);
+        configureVideoDevice(device, 0, 1);
 }
 
 void
 SettingsDisplay::on_pushButtonConfigureVoodoo_clicked()
 {
     voodoo_cfg_changed |= DeviceConfig::ConfigureDevice(&voodoo_device);
+}
+
+void
+SettingsDisplay::on_pushButtonConfigurePowerVR_clicked()
+{
+    powervr_cfg_changed |= DeviceConfig::ConfigureDevice(&powervr_pcx_device);
+}
+
+void
+SettingsDisplay::on_checkBoxPowerVR_stateChanged(int state)
+{
+    ui->pushButtonConfigurePowerVR->setEnabled(state == Qt::Checked);
 }
 
 void
@@ -302,7 +399,10 @@ SettingsDisplay::on_comboBoxVideo_currentIndexChanged(int index)
     else
         ui->pushButtonConfigureVideo->setEnabled(video_card_has_config(videoCard[0]) > 0);
     bool machineHasPci = machine_has_bus(machineId, MACHINE_BUS_PCI) > 0;
-    ui->pushButtonConfigureVoodoo->setEnabled(machineHasPci && ui->checkBoxVoodoo->isChecked());
+    ui->checkBoxPowerVR->setEnabled(machineHasPci);
+    if (!machineHasPci)
+        ui->checkBoxPowerVR->setChecked(false);
+    ui->pushButtonConfigurePowerVR->setEnabled(machineHasPci && ui->checkBoxPowerVR->isChecked());
 
     bool machineHasIsa16 = machine_has_bus(machineId, MACHINE_BUS_ISA16) > 0;
     bool machineHasMca   = machine_has_bus(machineId, MACHINE_BUS_MCA) > 0;
@@ -316,32 +416,30 @@ SettingsDisplay::on_comboBoxVideo_currentIndexChanged(int index)
     bool machineSupportsDa2  = (machineHasMca && device_available(&ps55da2_device) && !videoCardHasDa2);
 
     ui->checkBox8514->setEnabled(machineSupports8514);
-    ui->checkBox8514->setChecked(ibm8514_standalone_enabled && machineSupports8514);
+    if (!machineSupports8514)
+        ui->checkBox8514->setChecked(false);
 
     ui->pushButtonConfigure8514->setEnabled(ui->checkBox8514->isEnabled() && ui->checkBox8514->isChecked());
 
     ui->checkBoxXga->setEnabled(machineSupportsXga);
-    ui->checkBoxXga->setChecked(xga_standalone_enabled && machineSupportsXga);
+    if (!machineSupportsXga)
+        ui->checkBoxXga->setChecked(false);
 
     ui->checkBoxDa2->setEnabled(machineSupportsDa2);
-    ui->checkBoxDa2->setChecked(da2_standalone_enabled && machineSupportsDa2);
+    if (!machineSupportsDa2)
+        ui->checkBoxDa2->setChecked(false);
 
     ui->pushButtonConfigureXga->setEnabled(ui->checkBoxXga->isEnabled() && ui->checkBoxXga->isChecked());
     ui->pushButtonConfigureDa2->setEnabled(ui->checkBoxDa2->isEnabled() && ui->checkBoxDa2->isChecked());
 
     scSecondary->removeRows();
 
+    QSignalBlocker secondarySignals(ui->comboBoxVideoSecondary);
     ui->comboBoxVideoSecondary->clear();
     Models::Batch secondaryRows(ui->comboBoxVideoSecondary->model());
     secondaryRows.add(QObject::tr("None"), 0);
     scSecondary->addDevice(NULL, "None");
 
-    // TODO: Implement support for selecting non-MDA secondary cards properly when MDA cards are the primary ones.
-    if (video_card_get_flags(videoCard[0]) == VIDEO_FLAG_TYPE_MDA) {
-        secondaryRows.commit();
-        ui->comboBoxVideoSecondary->setCurrentIndex(0);
-        return;
-    }
     int selectedSecondaryRow = 0;
     /* The machine's own external display is not a card, so it is not part of the loop below, and
        it is only offered when the machine's fixed video can drive one. */
@@ -361,15 +459,13 @@ SettingsDisplay::on_comboBoxVideo_currentIndexChanged(int index)
         const device_t *video_dev = card.dev;
         const QString  &name      = card.name;
 
-        int secondaryFlags = video_card_get_flags(c);
-
         const device_t *primary_dev = video_card_getdevice(videoCard[0]);
         const bool primary_is_agp   = primary_dev && (primary_dev->flags & DEVICE_AGP);
         const bool secondary_is_agp = video_dev   && (video_dev->flags   & DEVICE_AGP);
 
-        if (card.available
-            && device_is_valid(video_dev, machineId)
-            && (secondaryFlags == VIDEO_FLAG_TYPE_SECONDARY)
+        /* Cards that cannot drive a second monitor are not offered here. */
+        if (card.available && device_is_valid(video_dev, machineId)
+            && video_card_is_secondary(machineId, videoCard[0], c)
             && !(primary_is_agp && secondary_is_agp)) {
             int row = secondaryRows.add(name, c);
             scSecondary->addDevice(video_dev, name);
@@ -378,13 +474,12 @@ SettingsDisplay::on_comboBoxVideo_currentIndexChanged(int index)
         }
     }
     secondaryRows.commit();
-    ui->comboBoxVideoSecondary->setCurrentIndex(selectedSecondaryRow);
+    if (machine_has_flags(machineId, MACHINE_VIDEO_ONLY) && !machine_has_flags(machineId, MACHINE_VIDEO_EXT))
+        selectedSecondaryRow = 0;
 
-    if ((videoCard[1] == 0) || ((machine_has_flags(machineId, MACHINE_VIDEO_ONLY) > 0) &&
-                                !machine_has_flags(machineId, MACHINE_VIDEO_EXT))) {
-        ui->comboBoxVideoSecondary->setCurrentIndex(0);
-        ui->pushButtonConfigureVideoSecondary->setEnabled(false);
-    }
+    ui->comboBoxVideoSecondary->setCurrentIndex(selectedSecondaryRow);
+    secondarySignals.unblock();
+    on_comboBoxVideoSecondary_currentIndexChanged(ui->comboBoxVideoSecondary->currentIndex());
 
     // Is the currently selected video card a voodoo?
     if (ui->comboBoxVideo->currentText().contains(voodooRegex)) {
@@ -403,10 +498,11 @@ SettingsDisplay::on_comboBoxVideo_currentIndexChanged(int index)
         ui->checkBoxVoodoo->setDisabled(true);
     } else {
         ui->checkBoxVoodoo->setEnabled(machineHasPci);
-        if (machineHasPci) {
-            ui->checkBoxVoodoo->setChecked(voodoo_enabled);
-        }
+        if (!machineHasPci)
+            ui->checkBoxVoodoo->setChecked(false);
     }
+
+    ui->pushButtonConfigureVoodoo->setEnabled(machineHasPci && ui->checkBoxVoodoo->isChecked());
 
     if (Settings::settings->input != nullptr)
         Settings::settings->input->onCurrentMachineChanged(machineId);
@@ -461,7 +557,7 @@ void
 SettingsDisplay::on_pushButtonConfigureVideoSecondary_clicked()
 {
     auto *device = video_card_getdevice(ui->comboBoxVideoSecondary->currentData().toInt());
-    gfxcard_cfg_changed[1] |= DeviceConfig::ConfigureDevice(device, 2);
+    configureVideoDevice(device, 1, 2);
 }
 
 void
@@ -491,6 +587,7 @@ SettingsDisplay::on_pushButtonExportDefault_clicked()
             auto     size  = ddc_create_default_edid(&bytes);
             file.write((char *) bytes, size);
             file.close();
+            free(bytes);
         }
     }
 }

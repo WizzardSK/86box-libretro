@@ -55,6 +55,7 @@
 #include <86box/rom.h>
 #include <86box/sound.h>
 #include <86box/ui.h>
+#include <86box/usb.h>
 
 #define DEVICE_MAX 512 /* max # of devices */
 
@@ -242,7 +243,7 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "Cirrus Logic GD5428 (MCA) (IBM SVGA Adapter/A)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
         { .old = "Cirrus Logic GD5426 (MCA) (Reply Video Adapter)", .new = "Cirrus Logic GD5426 (MCA)" },
         { .old = "3dfx Voodoo3 2000 (On-Board 8MB SGRAM)", .new = "3dfx Voodoo3 2000 (On-Board)" },
-        { .old = "SiS 530/620 (6306) Onboard AGP", .new = "SiS 6306 (5598/530/620) On-Board AGP" },
+        { .old = "SiS 6306 (5598/530/620) On-Board AGP", .new = "SiS 6306 (530/620) On-Board AGP" },
         { .old = "Gravis/Synergy Vipermax", .new = "Synergy ViperMAX" },
         { .old = "Colorplus", .new = "Plantronics Colorplus" },
         { .old = "Creative Sound Blaster PCI 128 (ES1373)", .new = "Sound Blaster PCI 128 (ES1373)" },
@@ -263,22 +264,38 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "Cirrus Logic GD5428 (MCA)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
         { .old = "ATI Mach64GX ISA", .new = "ATI Graphics Pro Turbo (Mach64GX) ISA" },
         { .old = "ATI Mach64GX VLB", .new = "ATI Graphics Pro Turbo (Mach64GX) VLB" },
+        { .old = "ATI Rage Fury Pro AGP", .new = "ATI Rage 128 Pro (Fury Pro)" },
+        { .old = "ATI Xpert 128 PCI", .new = "ATI Rage 128 (Xpert 128)" }, // pre-7.0
+        { .old = "ATI Rage 128 (Xpert 128)", .new = "ATI Rage 128 GL PCI (Xpert 128)" },
+        { .old = "ATI 3D Rage IIC", .new = "ATI Rage IIc PCI" },
+        { .old = "ATI 3D Rage IIC AGP", .new = "ATI Rage IIc AGP" },
+        { .old = "ATI 3D Rage Pro Turbo AGP (On-Board)", .new = "ATI Rage Pro Turbo AGP (On-Board)" },
+        { .old = "Novell NE2100/NE1500T", .new = "Novell NE2100" },
+        { .old = "Rendition Verite V2200 (experimental)", .new = "Rendition Verite V2200" },
         { 0 }
     };
+
+    /* The INI reader encodes section names in the current locale. Use
+       ASCII keys for these UTF-8 labels and keep the V2200's existing key. */
+    const char *name = dev->name;
+    if (!strcmp(name, "Rendition Vérité V1000"))
+        name = "Rendition Verite V1000";
+    else if (!strcmp(name, "Rendition Vérité V2200"))
+        name = "Rendition Verite V2200";
 
     ctx->dev      = dev;
     ctx->instance = inst;
     if (inst)
-        sprintf(ctx->name, "%s #%i", dev->name, inst);
+        sprintf(ctx->name, "%s #%i", name, inst);
     else
-        strncpy(ctx->name, dev->name, sizeof(ctx->name) - 1);
+        strncpy(ctx->name, name, sizeof(ctx->name) - 1);
 
     if (!config_find_section(ctx->name)) {
         /* Find and migrate old config sections. */
         void *old_sec;
         char  old_name[2048];
         for (int i = 0; section_migrations[i].new; i++) {
-            if (!strcmp(dev->name, section_migrations[i].new)) {
+            if (!strcmp(name, section_migrations[i].new)) {
                 if (inst) {
                     sprintf(old_name, "%s #%i", section_migrations[i].old, inst);
                     old_sec = config_find_section(old_name);
@@ -298,7 +315,7 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         if (inst) {
             /* If a numbered section is not present, but a non-numbered of
                the same name is, rename the non-numbered section to numbered. */
-            old_sec = config_find_section((char *) dev->name);
+            old_sec = config_find_section((char *) name);
             if (old_sec)
                 config_rename_section(old_sec, ctx->name);
         }
@@ -608,11 +625,13 @@ device_close_all(void)
     }
 }
 
+/* Close the devices that have all of match_flags and were added as instance inst, or as any instance if inst is -1. */
 void
-device_close_by_flags(uint32_t match_flags)
+device_close_by_flags_inst(uint32_t match_flags, int inst)
 {
     for (int16_t c = (DEVICE_MAX - 1); c >= 0; c--) {
-        if ((devices[c] != NULL) && ((devices[c]->flags & match_flags) == match_flags)) {
+        if ((devices[c] != NULL) && ((devices[c]->flags & match_flags) == match_flags) &&
+            ((inst == -1) || (device_state[c].inst == inst))) {
 #ifdef ENABLE_DEVICE_LOG
             if (devices[c]->name)
                 device_log("Closing device: \"%s\"...\n", devices[c]->name);
@@ -624,6 +643,12 @@ device_close_by_flags(uint32_t match_flags)
             memset(&(device_state[c]), 0x00, sizeof(device_state_t));
         }
     }
+}
+
+void
+device_close_by_flags(uint32_t match_flags)
+{
+    device_close_by_flags_inst(match_flags, -1);
 }
 
 void
@@ -666,6 +691,16 @@ device_get_priv(const device_t *dev)
     }
 
     return (NULL);
+}
+
+void *
+device_get_priv_inst(const device_t *dev, int inst)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if (devices[c] == dev && device_state[c].inst == inst)
+            return device_priv[c];
+    }
+    return NULL;
 }
 
 int
@@ -949,26 +984,10 @@ device_force_redraw(void)
     }
 }
 
-int
-device_has_power_button(void)
+const device_t *
+device_get_current(void)
 {
-    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
-        if ((devices[c] != NULL) && (devices[c]->power_button != NULL))
-            return 1;
-    }
-
-    return 0;
-}
-
-void
-device_power_button(void)
-{
-    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
-        if (devices[c] != NULL) {
-            if (devices[c]->power_button != NULL)
-                devices[c]->power_button(device_priv[c]);
-        }
-    }
+    return device_current.dev;
 }
 
 int
@@ -1253,6 +1272,10 @@ device_is_valid(const device_t *device, int mch)
             ret = 0;
         else
             ret = machine_has_bus(mch, device->flags & DEVICE_BUS);
+
+        /* A PCI USB card brings a USB bus to a board without one. */
+        if (!ret && (device->flags & DEVICE_USB))
+            ret = usb_card_has_bus(mch);
     }
 
     return ret;

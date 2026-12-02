@@ -2,6 +2,9 @@
 #define QT_SETTINGSDISPLAY_HPP
 
 #include <QWidget>
+#ifdef RDV2X_HOST_VIDEO
+#    include <QVariant>
+#endif
 
 #define VIDEOCARD_MAX 2
 
@@ -10,6 +13,7 @@ class SettingsDisplay;
 }
 
 class SettingsCompleter;
+struct _device_;
 
 class SettingsDisplay : public QWidget {
     Q_OBJECT
@@ -36,6 +40,8 @@ private slots:
 
     void on_checkBoxVoodoo_stateChanged(int state);
     void on_pushButtonConfigureVoodoo_clicked();
+    void on_checkBoxPowerVR_stateChanged(int state);
+    void on_pushButtonConfigurePowerVR_clicked();
 
     void on_checkBox8514_stateChanged(int state);
     void on_pushButtonConfigure8514_clicked();
@@ -57,6 +63,7 @@ private:
 
     int                  gfxcard_cfg_changed[VIDEOCARD_MAX] = { 0, 0 };
     int                  voodoo_cfg_changed                 = 0;
+    int                  powervr_cfg_changed                = 0;
     int                  ibm8514_cfg_changed                = 0;
     int                  xga_cfg_changed                    = 0;
     int                  ps55da2_cfg_changed                = 0;
@@ -68,6 +75,18 @@ private:
     bool                 fillingVideo             = false;
 
     QString previousEDIDPath;
+
+    void configureVideoDevice(const _device_ *device, int slot, int instance);
+#ifdef RDV2X_HOST_VIDEO
+    struct VideoInputSettings {
+        const _device_ *device = nullptr;
+        int instance = 0;
+        QVariantMap original;
+        QVariantMap staged;
+    };
+    VideoInputSettings videoInput[VIDEOCARD_MAX];
+    void saveVideoInput(bool live);
+#endif
 
     void updateDisplay();
 

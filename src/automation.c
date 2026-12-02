@@ -41,6 +41,7 @@ typedef SOCKET sock_t;
 #    define SOCK_INVALID INVALID_SOCKET
 #    define sock_close   closesocket
 #    define SOCK_SHUT_RW SD_BOTH
+#    define SOCK_SHUT_RD SD_RECEIVE
 #else
 #    include <fcntl.h>
 #    include <netdb.h>
@@ -53,6 +54,7 @@ typedef int sock_t;
 #    define SOCK_INVALID (-1)
 #    define sock_close   close
 #    define SOCK_SHUT_RW SHUT_RDWR
+#    define SOCK_SHUT_RD SHUT_RD
 #endif
 #define HAVE_STDARG_H
 #include <86box/86box.h>
@@ -63,21 +65,31 @@ typedef int sock_t;
 #include <86box/device.h>
 #include <86box/timer.h>
 #include <86box/fdd.h>
+#include <86box/fat_image.h>
 #include <86box/cdrom.h>
+#include <86box/scsi_device.h>
+#include <86box/rdisk.h>
+#include <86box/mo.h>
 #include <86box/hdd.h>
 #include <86box/machine.h>
 #include <86box/sound.h>
 #include <86box/keyboard.h>
+#include <86box/io.h>
 #include <86box/mem.h>
+#include <86box/usb.h>
 #include <86box/mouse.h>
+#include <86box/path.h>
+#include <86box/pci.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
 #include <86box/ui.h>
 #include <86box/video.h>
 #include <86box/version.h>
 #include <86box/nvr.h>
-#include <86box/acpi.h>
+#include <86box/char.h>
+#include <86box/serial.h>
 #include <86box/automation.h>
+#include <86box/runctl.h>
 #include <zstd.h>
 #ifdef USE_GDBSTUB
 #    include <86box/gdbstub.h>
@@ -87,6 +99,9 @@ typedef int sock_t;
 #define REQ_MAX             4096
 #define MEM_MAX             65536
 #define KEY_QUEUE_MAX       64
+#define LOG_RING            65536              /* the log's last bytes, for log */
+#define MEDIA_DIR           "automation-media" /* in the VM directory, for media put */
+#define MEDIA_NAME_MAX      (REQ_MAX - 1) /* any name the request line can hold */
 /* Emulated ms between injected key events. One event can be up to six bytes
    in scan code set 2 (fake shifts around extended keys); delivering many at
    the same instant overflows the keyboard's 16-byte FIFO and loses keys. */
@@ -115,6 +130,7 @@ enum {
     CMD_STEP,
     CMD_WAIT_TEXT,
     CMD_WAIT_MEM,
+    CMD_WAIT_SERIAL,
     CMD_KEYS,
     CMD_WAIT_SOUND,
     CMD_WAIT_SILENCE
@@ -129,6 +145,8 @@ typedef struct {
 char automation_path[1024]       = "";
 char automation_token_file[1024] = "";
 int  automation_start_held       = 0;
+int  automation_seed_set         = 0;
+uint32_t automation_seed         = 0;
 int  automation_allow_remote     = 0;
 int  automation_insecure         = 0;
 
@@ -137,6 +155,7 @@ static thread_t *listen_thread;
 static sock_t    listen_fd = SOCK_INVALID;
 static sock_t    client_fd = SOCK_INVALID;
 static event_t  *req_done;
+static char      fatal_msg[1024]; /* for the client, on a fatal error */
 
 /* Transport: a UNIX domain socket (owner-only file permissions) or TCP,
    which any local process can reach, so TCP clients must present a token. */
@@ -151,11 +170,14 @@ static char       req_line[REQ_MAX];
 static atomic_int req_pending;
 static strbuf_t   resp;
 
+static int is_held(void);
+
 /* CPU thread state. */
-static int      held;
-extern bool     fast_forward; /* the UI's (qt_main.cpp, sdl_main.c) */
 static int      cmd;          /* long-running command in progress */
 static int      cmd_was_held; /* hold again once the command finishes */
+static int      cmd_paced;    /* a step from held follows the shared mode instead of running fast */
+static uint32_t reasons_back; /* pause reasons that took effect again when the claim last ended */
+static atomic_int disconnect_pending; /* a disconnect's cleanup hasn't run on the CPU thread yet */
 static uint64_t cmd_deadline; /* emulated ms at which step/wait ends */
 static char     wait_text[REQ_MAX];
 static uint32_t wait_addr;
@@ -178,9 +200,6 @@ static uint32_t soft_resets;
 static uint64_t last_reset_ms;
 
 /* Emulation speed, sampled over each second of emulated time. */
-static uint32_t speed_wall_start;
-static uint64_t speed_emu_start;
-static int      speed_percent = -1;
 
 /* Most recent frame handed to the renderer for monitor 0. */
 static mutex_t  *frame_mutex;
@@ -225,6 +244,31 @@ static int         rec_prev_w;
 static int         rec_prev_h;
 static int         rec_need_key;
 static uint32_t rec_frames;
+
+/* COM ports with the "automation" backend. Positions count every byte since
+   startup, so a client can read on from where it left off; the oldest bytes
+   are dropped once more than SERIAL_OUT_MAX are waiting. */
+#define SERIAL_OUT_MAX 65536 /* a power of two */
+#define SERIAL_IN_MAX  65536
+
+typedef struct {
+    int      attached;
+    uint8_t  out[SERIAL_OUT_MAX]; /* guest to client */
+    uint64_t out_pos;             /* bytes the guest has sent */
+    uint64_t out_last_ms;         /* emulated ms of the last one */
+    uint8_t  in[SERIAL_IN_MAX];   /* client to guest */
+    int      in_head;
+    int      in_count;
+    uint64_t in_pos;  /* bytes the guest has taken */
+    uint64_t in_tsc;  /* CPU timestamp when it took the last one */
+    uint32_t lines;  /* CTS, DSR, DCD and RI, as the guest sees them */
+    uint32_t control; /* DTR, RTS and break, as the guest sets them */
+} serial_port_state_t;
+
+static serial_port_state_t *serial_ports[SERIAL_MAX];
+static int                  wait_port;
+static uint64_t             wait_scan;  /* where the next search starts */
+static uint64_t             wait_found; /* where the text was found */
 
 static void
 sb_printf(strbuf_t *sb, const char *fmt, ...)
@@ -335,14 +379,93 @@ peek_phys(uint32_t addr)
     return val;
 }
 
-/* The same for a client's writes (memw). */
-static void
-poke_phys(uint32_t addr, uint8_t val)
+/* memr and memw's views: the mem_view_*() ones, and linear, the processor's
+   view through its page tables. */
+#define VIEW_LINEAR -1
+
+/* The words after memr's or memw's first two: a view and an access width
+   (1, 2 or 4), in either order. Returns 0 on a word that is neither. */
+static int
+mem_options(int argc, char **argv, int *view, int *width)
+{
+    static const struct {
+        const char *name;
+        int         view;
+    } views[] = {
+        { "bus", MEM_VIEW_BUS },
+        { "cpu", MEM_VIEW_CPU },
+        { "normal", MEM_VIEW_CPU_NORMAL },
+        { "smm", MEM_VIEW_CPU_SMM },
+        { "linear", VIEW_LINEAR },
+    };
+
+    *view  = MEM_VIEW_BUS;
+    *width = 1;
+    for (int i = 3; i < argc; i++) {
+        int known = 0;
+
+        if (!strcmp(argv[i], "1") || !strcmp(argv[i], "2") || !strcmp(argv[i], "4")) {
+            *width = atoi(argv[i]);
+            known  = 1;
+        }
+        for (size_t j = 0; !known && (j < (sizeof(views) / sizeof(views[0]))); j++) {
+            if (!strcmp(argv[i], views[j].name)) {
+                *view = views[j].view;
+                known = 1;
+            }
+        }
+        if (!known)
+            return 0;
+    }
+    return 1;
+}
+
+/* One access of width bytes for a client, not charged to the emulated CPU
+   (see peek_phys). A linear address is translated as the processor would,
+   but with supervisor rights, so a debugger reaches user and read-only pages
+   alike. Returns 0 if a linear address has no page. */
+static int
+mem_access(int view, uint32_t addr, int width, int write, uint32_t *val)
 {
     int saved = cycles;
 
-    mem_writeb_phys(addr, val);
+    if (view == VIEW_LINEAR) {
+        if (((addr & 0xfff) + width) > 0x1000) {
+            /* Across a page boundary: byte by byte, each through its page. */
+            uint32_t v = 0;
+
+            for (int i = 0; i < width; i++) {
+                uint32_t b = (*val >> (i << 3)) & 0xff;
+
+                if (!mem_access(view, addr + i, 1, write, &b))
+                    return 0;
+                v |= b << (i << 3);
+            }
+            if (!write)
+                *val = v;
+            return 1;
+        }
+        if (cr0 >> 31) {
+            int      saved_override = cpl_override;
+            uint64_t pa;
+
+            cpl_override = 1;
+            pa           = mmutranslate_noabrt(addr, write);
+            cpl_override = saved_override;
+            if (pa > 0xffffffffULL)
+                return 0;
+            addr = (uint32_t) pa;
+        }
+        addr &= rammask;
+        view = MEM_VIEW_CPU;
+    }
+
+    if (write)
+        mem_view_write(view, addr, *val, width);
+    else
+        *val = mem_view_read(view, addr, width);
     cycles = saved;
+    return 1;
 }
 
 static int
@@ -421,6 +544,234 @@ cmd_text(void)
     sb_printf(&resp, "]}");
 }
 
+/* ---- Serial ports (CPU thread) ---- */
+
+static serial_port_state_t *
+serial_state(int port)
+{
+    return ((port >= 1) && (port <= SERIAL_MAX)) ? serial_ports[port - 1] : NULL;
+}
+
+void
+automation_serial_attach(int port, int attached)
+{
+    serial_port_state_t *s;
+
+    if ((port < 1) || (port > SERIAL_MAX))
+        return;
+    s = serial_ports[port - 1];
+    if (!s) {
+        if (!attached)
+            return;
+        s        = (serial_port_state_t *) calloc(1, sizeof(serial_port_state_t));
+        s->lines = CHAR_COM_CTS | CHAR_COM_DSR | CHAR_COM_DCD;
+        serial_ports[port - 1] = s;
+    }
+    s->attached = attached;
+}
+
+void
+automation_serial_out(int port, uint8_t val)
+{
+    serial_port_state_t *s = serial_state(port);
+
+    if (!s)
+        return;
+    s->out[s->out_pos & (SERIAL_OUT_MAX - 1)] = val;
+    s->out_pos++;
+    s->out_last_ms = emu_ms;
+}
+
+int
+automation_serial_in(int port, uint8_t *val, double byte_us)
+{
+    serial_port_state_t *s = serial_state(port);
+
+    if (!s || !s->in_count)
+        return 0;
+    if (byte_us > 0.0) {
+        /* TIMER_USEC is CPU cycles per microsecond, in 32.32 fixed point. A
+           timestamp that went backwards (the guest wrote the TSC) restarts. */
+        uint64_t gap = (uint64_t) (byte_us * ((double) TIMER_USEC / 4294967296.0));
+        if ((tsc >= s->in_tsc) && ((tsc - s->in_tsc) < gap))
+            return 0;
+        s->in_tsc = tsc;
+    }
+    *val       = s->in[s->in_head];
+    s->in_head = (s->in_head + 1) % SERIAL_IN_MAX;
+    s->in_count--;
+    s->in_pos++;
+    return 1;
+}
+
+uint32_t
+automation_serial_lines(int port)
+{
+    serial_port_state_t *s = serial_state(port);
+
+    return s ? s->lines : 0;
+}
+
+void
+automation_serial_control(int port, uint32_t control)
+{
+    serial_port_state_t *s = serial_state(port);
+
+    if (s)
+        s->control = control;
+}
+
+static uint64_t
+serial_oldest(const serial_port_state_t *s)
+{
+    return (s->out_pos > SERIAL_OUT_MAX) ? (s->out_pos - SERIAL_OUT_MAX) : 0;
+}
+
+/* The port named in a request, or NULL after replying with an error. */
+static serial_port_state_t *
+serial_arg(const char *arg, int *port)
+{
+    serial_port_state_t *s;
+    char                 msg[64];
+
+    *port = atoi(arg);
+    s     = serial_state(*port);
+    if (!s) {
+        snprintf(msg, sizeof(msg), "COM%d has no automation backend", *port);
+        respond_error(msg);
+    }
+    return s;
+}
+
+/* Search what the guest sent, from wait_scan on, for wait_text. */
+static int
+serial_contains(void)
+{
+    serial_port_state_t *s    = serial_state(wait_port);
+    size_t               nlen = strlen(wait_text);
+    uint64_t             p;
+
+    if (!s)
+        return 0;
+    if (wait_scan < serial_oldest(s))
+        wait_scan = serial_oldest(s);
+    for (p = wait_scan; (p + nlen) <= s->out_pos; p++) {
+        size_t i;
+        for (i = 0; i < nlen; i++) {
+            if (s->out[(p + i) & (SERIAL_OUT_MAX - 1)] != (uint8_t) wait_text[i])
+                break;
+        }
+        if (i == nlen) {
+            wait_found = p;
+            return 1;
+        }
+    }
+    /* A match could still start in the last nlen - 1 bytes. */
+    wait_scan = p;
+    return 0;
+}
+
+static void
+sb_serial_lines(strbuf_t *sb, const serial_port_state_t *s)
+{
+    sb_printf(sb, ",\"dtr\":%d,\"rts\":%d,\"break\":%d,\"cts\":%d,\"dsr\":%d,\"dcd\":%d,\"ri\":%d",
+              !!(s->control & CHAR_COM_DTR), !!(s->control & CHAR_COM_RTS), !!(s->control & CHAR_COM_BREAK),
+              !!(s->lines & CHAR_COM_CTS), !!(s->lines & CHAR_COM_DSR), !!(s->lines & CHAR_COM_DCD),
+              !!(s->lines & CHAR_COM_RI));
+}
+
+/* serial read <port> [<from> [<max>]]: what the guest sent from position
+   <from> on (default: the oldest byte still kept). */
+static void
+cmd_serial_read(int argc, char **argv)
+{
+    serial_port_state_t *s;
+    int                  port;
+    uint64_t             from, lost = 0, oldest;
+    uint64_t             max = SERIAL_OUT_MAX;
+    uint8_t             *buf;
+    int                  n;
+
+    if (!(s = serial_arg(argv[2], &port)))
+        return;
+    from = (argc >= 4) ? strtoull(argv[3], NULL, 0) : 0;
+    if (argc >= 5) {
+        max = strtoull(argv[4], NULL, 0);
+        if (!max || (max > SERIAL_OUT_MAX)) {
+            respond_error("max out of range");
+            return;
+        }
+    }
+    oldest = serial_oldest(s);
+    if (from < oldest) {
+        lost = oldest - from;
+        from = oldest;
+    }
+    if (from > s->out_pos)
+        from = s->out_pos;
+    n   = (int) (((s->out_pos - from) < max) ? (s->out_pos - from) : max);
+    buf = malloc(n ? n : 1);
+    for (int i = 0; i < n; i++)
+        buf[i] = s->out[(from + i) & (SERIAL_OUT_MAX - 1)];
+    resp.len = 0;
+    sb_printf(&resp, "{\"ok\":true,\"port\":%d,\"attached\":%s,\"from\":%llu,\"next\":%llu,\"pos\":%llu,\"lost\":%llu,"
+                     "\"last_ms\":%llu,\"pending\":%d,\"taken\":%llu,\"ms\":%llu",
+              port, s->attached ? "true" : "false", (unsigned long long) from, (unsigned long long) (from + n),
+              (unsigned long long) s->out_pos, (unsigned long long) lost, (unsigned long long) s->out_last_ms,
+              s->in_count, (unsigned long long) s->in_pos, (unsigned long long) emu_ms);
+    sb_serial_lines(&resp, s);
+    sb_printf(&resp, ",\"data\":\"");
+    sb_hex(&resp, buf, n);
+    sb_printf(&resp, "\"}");
+    free(buf);
+}
+
+/* serial write <port> <hex>: bytes for the guest, delivered at the rate
+   the guest's UART is set to as emulated time passes. */
+static void
+cmd_serial_write(char **argv)
+{
+    serial_port_state_t *s;
+    int                  port, len;
+    uint8_t             *buf;
+
+    if (!(s = serial_arg(argv[2], &port)))
+        return;
+    buf = malloc(strlen(argv[3]) / 2 + 1);
+    len = parse_hex_bytes(argv[3], buf, strlen(argv[3]) / 2 + 1);
+    if (len <= 0)
+        respond_error("bad hex bytes");
+    else if ((s->in_count + len) > SERIAL_IN_MAX)
+        respond_error("input queue full");
+    else {
+        for (int i = 0; i < len; i++)
+            s->in[(s->in_head + s->in_count + i) % SERIAL_IN_MAX] = buf[i];
+        s->in_count += len;
+        resp.len = 0;
+        sb_printf(&resp, "{\"ok\":true,\"port\":%d,\"queued\":%d,\"pending\":%d,\"ms\":%llu}",
+                  port, len, s->in_count, (unsigned long long) emu_ms);
+    }
+    free(buf);
+}
+
+/* serial lines <port> <cts> <dsr> <dcd> <ri>: the modem status lines the
+   guest sees, each 0 or 1. */
+static void
+cmd_serial_lines(char **argv)
+{
+    serial_port_state_t *s;
+    int                  port;
+
+    if (!(s = serial_arg(argv[2], &port)))
+        return;
+    s->lines = (atoi(argv[3]) ? CHAR_COM_CTS : 0) | (atoi(argv[4]) ? CHAR_COM_DSR : 0) |
+               (atoi(argv[5]) ? CHAR_COM_DCD : 0) | (atoi(argv[6]) ? CHAR_COM_RI : 0);
+    resp.len = 0;
+    sb_printf(&resp, "{\"ok\":true,\"port\":%d,\"ms\":%llu", port, (unsigned long long) emu_ms);
+    sb_serial_lines(&resp, s);
+    sb_printf(&resp, "}");
+}
+
 /* ---- Machine information ---- */
 
 static void
@@ -474,10 +825,35 @@ cmd_info(void)
         sb_printf(&resp, "}");
         first = 0;
     }
-    sb_printf(&resp, "],\"hard_resets\":%u,\"soft_resets\":%u,\"last_reset_ms\":%llu,\"speed_percent\":%d,"
+    sb_printf(&resp, "],\"serial\":[");
+    first = 1;
+    for (int i = 0; i < SERIAL_MAX; i++) {
+        serial_port_state_t *s = serial_ports[i];
+        if (!com_ports[i].enabled)
+            continue;
+        sb_printf(&resp, "%s{\"port\":%d,\"device\":", first ? "" : ",", i + 1);
+        sb_json_string(&resp, com_ports[i].device ? char_get_device(com_ports[i].device)->internal_name : "none");
+        if (com_ports[i].char_port.attached)
+            sb_printf(&resp, ",\"baud\":%u,\"data_bits\":%u,\"parity\":%u,\"stop_bits\":%u",
+                      com_ports[i].char_port.com.baud, com_ports[i].char_port.com.data_bits,
+                      com_ports[i].char_port.com.parity, com_ports[i].char_port.com.stop_bits);
+        if (s) {
+            sb_printf(&resp, ",\"pos\":%llu,\"oldest\":%llu,\"last_ms\":%llu,\"pending\":%d",
+                      (unsigned long long) s->out_pos, (unsigned long long) serial_oldest(s),
+                      (unsigned long long) s->out_last_ms, s->in_count);
+            sb_serial_lines(&resp, s);
+        }
+        sb_printf(&resp, "}");
+        first = 0;
+    }
+    sb_printf(&resp, "]");
+#ifdef USE_GDBSTUB
+    sb_printf(&resp, ",\"gdbstub_port\":%d", gdbstub_port);
+#endif
+    sb_printf(&resp, ",\"hard_resets\":%u,\"soft_resets\":%u,\"last_reset_ms\":%llu,\"speed_percent\":%d,"
                      "\"ms\":%llu,\"frames\":%llu,\"held\":%s,\"paused\":%s,\"w\":%d,\"h\":%d}",
-              hard_resets, soft_resets, (unsigned long long) last_reset_ms, speed_percent,
-              (unsigned long long) emu_ms, (unsigned long long) frame_count, held ? "true" : "false",
+              hard_resets, soft_resets, (unsigned long long) last_reset_ms, runctl_speed(),
+              (unsigned long long) emu_ms, (unsigned long long) frame_count, is_held() ? "true" : "false",
               dopause ? "true" : "false", frame_w, frame_h);
 }
 
@@ -615,7 +991,7 @@ aud_close_seg(aud_t *a)
 }
 
 void
-automation_audio(int src, const void *buf, int size, int is_float)
+automation_audio(int src, const void *buf, int size)
 {
     aud_t *a;
     int    n = size / 2;
@@ -635,14 +1011,7 @@ automation_audio(int src, const void *buf, int size, int is_float)
         aud_scratch     = realloc(aud_scratch, size * sizeof(int16_t));
         aud_scratch_len = size;
     }
-    if (is_float) {
-        const float *f = (const float *) buf;
-        for (int i = 0; i < size; i++) {
-            float v = f[i] * 32768.0f;
-            aud_scratch[i] = (v >= 32767.0f) ? 32767 : ((v <= -32768.0f) ? -32768 : (int16_t) v);
-        }
-    } else
-        memcpy(aud_scratch, buf, size * sizeof(int16_t));
+    memcpy(aud_scratch, buf, size * sizeof(int16_t));
 
     if (!a->ring || (a->rate != rate)) {
         if (a->open) {
@@ -770,7 +1139,7 @@ aud_stop(strbuf_t *sb)
         sb_printf(sb, "]}");
 }
 
-/* audio start <dir> | audio stop | audio level <ms> | audio read <stream> <ms> */
+/* audio start <dir> | audio stop | audio level <ms> | audio read <stream> <ms> | audio tone <hz> [<dBFS>] */
 static void
 handle_audio(int argc, char **argv, char **rest)
 {
@@ -934,9 +1303,15 @@ handle_audio(int argc, char **argv, char **rest)
         sb_base64(&resp, (const uint8_t *) out, n * 2 * sizeof(int16_t));
         sb_printf(&resp, "\"}");
         free(out);
+    } else if (((argc == 3) || (argc == 4)) && !strcmp(argv[1], "tone")) {
+        /* audio tone <hz> [<dBFS>]: a sine (default -6 dBFS) replaces the
+           host's input (what cards record); audio tone 0 gives it back. */
+        sound_in_set_test_tone(strtod(argv[2], NULL), (argc == 4) ? strtod(argv[3], NULL) : -6.0);
+        resp.len = 0;
+        sb_printf(&resp, "{\"ok\":true,\"ms\":%llu}", (unsigned long long) emu_ms);
     } else
         respond_error("usage: audio start [<dir>] | audio stop | audio level <ms> | audio read <stream> <ms> | "
-                      "audio pull <stream> <from> [max_frames]");
+                      "audio pull <stream> <from> [max_frames] | audio tone <hz> [<dBFS>]");
 }
 
 /* wait sound / wait silence: arm the tap, or check it each quantum. */
@@ -1258,6 +1633,14 @@ automation_frame(int x, int y, int w, int h, int monitor_index)
     if (!target)
         return;
 
+    /* A half programmed CRTC can describe a frame that runs off the bitmap. */
+    if ((x < 0) || (y < 0) || (x >= target->w) || (y >= target->h))
+        return;
+    if ((x + w) > target->w)
+        w = target->w - x;
+    if ((y + h) > target->h)
+        h = target->h - y;
+
     thread_wait_mutex(frame_mutex);
     if ((w * h) > frame_alloc) {
         frame_alloc = w * h;
@@ -1274,12 +1657,112 @@ automation_frame(int x, int y, int w, int h, int monitor_index)
 
 /* ---- Request handling (CPU thread) ---- */
 
+/* The hold is RUN_PAUSE_HOLD, which runctl allows only under our claim. */
+static int
+is_held(void)
+{
+    return !!(runctl_pause_reasons() & RUN_PAUSE_HOLD);
+}
+
+static void
+sb_pause_reasons(strbuf_t *sb, uint32_t mask)
+{
+    static const struct {
+        uint32_t    flag;
+        const char *name;
+    } names[] = {
+        { RUN_PAUSE_USER,    "user"    },
+        { RUN_PAUSE_DIALOG,  "dialog"  },
+        { RUN_PAUSE_FOCUS,   "focus"   },
+        { RUN_PAUSE_REMOTE,  "remote"  },
+        { RUN_PAUSE_MESSAGE, "message" },
+        { RUN_PAUSE_FATAL,   "fatal"   },
+        { RUN_PAUSE_SYNC,    "sync"    },
+        { RUN_PAUSE_HOLD,    "hold"    },
+        { RUN_PAUSE_DEBUG,   "debug"   },
+        { RUN_PAUSE_SLEEP,   "sleep"   }
+    };
+    const char *sep = "";
+
+    sb_printf(sb, "[");
+    for (size_t i = 0; i < (sizeof(names) / sizeof(names[0])); i++) {
+        if (mask & names[i].flag) {
+            sb_printf(sb, "%s\"%s\"", sep, names[i].name);
+            sep = ",";
+        }
+    }
+    sb_printf(sb, "]");
+}
+
+static void
+hold(void)
+{
+    runctl_claim(RUN_CLAIM_AUTOMATION);
+    runctl_set_hold(1, 0);
+}
+
+/* Stop holding and hand the controls back. On the CPU thread. */
+static void
+release(void)
+{
+    reasons_back = runctl_unclaim(RUN_CLAIM_AUTOMATION);
+    if (reasons_back) {
+        strbuf_t sb = { 0 };
+        sb_pause_reasons(&sb, reasons_back);
+        pclog("Automation: released; paused again by %s\n", sb.buf);
+        free(sb.buf);
+    }
+}
+
+/* The client went away: abort what it left running. A held machine stays
+   held, with the controls still claimed, for the next client. */
+static void
+disconnected(UNUSED(void *priv))
+{
+    if (cmd != CMD_NONE) {
+        cmd = CMD_NONE;
+        if (cmd_was_held)
+            runctl_set_hold(1, 0);
+        cmd_was_held = 0;
+        if (aud_wait)
+            aud_wait_end();
+    }
+    atomic_store(&disconnect_pending, 0);
+}
+
 static void
 respond_ok_time(void)
 {
     resp.len = 0;
     sb_printf(&resp, "{\"ok\":true,\"ms\":%llu,\"frames\":%llu,\"held\":%s}",
-              (unsigned long long) emu_ms, (unsigned long long) frame_count, held ? "true" : "false");
+              (unsigned long long) emu_ms, (unsigned long long) frame_count, is_held() ? "true" : "false");
+}
+
+/* As respond_ok_time(), listing why files were left out of a folder or an archive that was mounted anyway. */
+static void
+respond_ok_left_out(int left_out)
+{
+    respond_ok_time();
+    if (left_out) {
+        static const struct {
+            int         flag;
+            const char *name;
+        } reasons[] = {
+            { FAT_IMAGE_LEFT_OUT_SPACE, "space" },
+            { FAT_IMAGE_LEFT_OUT_ROOT,  "root"  },
+            { FAT_IMAGE_LEFT_OUT_READ,  "read"  }
+        };
+        const char *sep = "";
+        resp.len--; /* reopen the object */
+        sb_printf(&resp, ",\"left_out\":[");
+        for (size_t i = 0; i < (sizeof(reasons) / sizeof(reasons[0])); i++) {
+            if (left_out & reasons[i].flag) {
+                sb_printf(&resp, "%s\"%s\"", sep, reasons[i].name);
+                sep = ",";
+            }
+        }
+        sb_printf(&resp, "]}");
+    }
 }
 
 /* Start a command that consumes emulated time. */
@@ -1287,23 +1770,36 @@ static void
 begin_timed(int which, uint64_t ms)
 {
     cmd          = which;
-    cmd_was_held = held;
+    cmd_was_held = is_held();
     cmd_deadline = emu_ms + ms;
-    held         = 0;
+    /* A command started from held runs as fast as the host allows, unless
+       it is a paced step. */
+    if (cmd_was_held)
+        runctl_set_hold(0, !cmd_paced);
+    cmd_paced = 0;
 }
 
 static void
 end_timed_stopped(int matched, const char *stopped)
 {
-    cmd      = CMD_NONE;
-    held     = cmd_was_held;
+    int which = cmd;
+
+    cmd = CMD_NONE;
+    if (cmd_was_held)
+        runctl_set_hold(1, 0);
+    cmd_was_held = 0;
     resp.len = 0;
     sb_printf(&resp, "{\"ok\":true,\"ms\":%llu,\"frames\":%llu,\"held\":%s",
-              (unsigned long long) emu_ms, (unsigned long long) frame_count, held ? "true" : "false");
+              (unsigned long long) emu_ms, (unsigned long long) frame_count, is_held() ? "true" : "false");
     if (matched >= 0)
         sb_printf(&resp, ",\"matched\":%s", matched ? "true" : "false");
     if (stopped)
         sb_printf(&resp, ",\"stopped\":\"%s\"", stopped);
+    if ((which == CMD_WAIT_SERIAL) && serial_state(wait_port)) {
+        if (matched > 0)
+            sb_printf(&resp, ",\"at\":%llu", (unsigned long long) wait_found);
+        sb_printf(&resp, ",\"next\":%llu", (unsigned long long) serial_state(wait_port)->out_pos);
+    }
     sb_printf(&resp, "%s}", timed_extra);
     timed_extra[0] = '\0';
     if (aud_wait)
@@ -1323,6 +1819,9 @@ wait_satisfied(void)
 {
     if (cmd == CMD_WAIT_TEXT)
         return text_contains(wait_text);
+
+    if (cmd == CMD_WAIT_SERIAL)
+        return serial_contains();
 
     if (cmd == CMD_WAIT_MEM) {
         for (int i = 0; i < wait_len; i++) {
@@ -1383,6 +1882,249 @@ fpu_reg80(int r, uint16_t *se, uint64_t *signif)
     }
 }
 
+/* The log's last LOG_RING bytes, for a client that can't read the log file
+   (log). 86Box logs from any thread, and before automation_init(). */
+static char        log_ring[LOG_RING];
+static uint64_t    log_pos; /* bytes logged since startup */
+static atomic_flag log_lock = ATOMIC_FLAG_INIT;
+
+static void
+log_ring_add(const char *text, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        log_ring[(log_pos + i) % LOG_RING] = text[i];
+    log_pos += len;
+}
+
+void
+automation_log_text(const char *text, int newline)
+{
+    while (atomic_flag_test_and_set_explicit(&log_lock, memory_order_acquire))
+        ;
+    log_ring_add(text, strlen(text));
+    if (newline)
+        log_ring_add("\n", 1);
+    atomic_flag_clear_explicit(&log_lock, memory_order_release);
+}
+
+/* log [<from> [<max>]]: what 86Box has logged from position `from` on. */
+static void
+cmd_log(int argc, char **argv)
+{
+    static char text[LOG_RING + 1];
+    uint64_t    from = (argc >= 2) ? strtoull(argv[1], NULL, 0) : 0;
+    uint64_t    max  = (argc >= 3) ? strtoull(argv[2], NULL, 0) : LOG_RING;
+    uint64_t    end;
+    uint64_t    lost = 0;
+    size_t      n;
+
+    while (atomic_flag_test_and_set_explicit(&log_lock, memory_order_acquire))
+        ;
+    end = log_pos;
+    if ((end > LOG_RING) && (from < (end - LOG_RING))) {
+        lost = end - LOG_RING - from;
+        from = end - LOG_RING;
+    }
+    if (from > end)
+        from = end;
+    n = (size_t) (((end - from) < max) ? (end - from) : max);
+    if (n > LOG_RING)
+        n = LOG_RING;
+    for (size_t i = 0; i < n; i++)
+        text[i] = log_ring[(from + i) % LOG_RING];
+    atomic_flag_clear_explicit(&log_lock, memory_order_release);
+    text[n] = '\0';
+
+    resp.len = 0;
+    sb_printf(&resp, "{\"ok\":true,\"from\":%llu,\"next\":%llu,\"pos\":%llu,\"lost\":%llu,\"text\":",
+              (unsigned long long) from, (unsigned long long) (from + n), (unsigned long long) end,
+              (unsigned long long) lost);
+    sb_json_string(&resp, text);
+    sb_printf(&resp, "}");
+}
+
+/* Files a client sends (media put) go in MEDIA_DIR. The name only has to
+   stay in it, which the OS doesn't see to; anything else it refuses (too
+   long, characters it doesn't allow) comes back as its error. */
+static int
+media_name_ok(const char *name)
+{
+    return name[0] && strcmp(name, ".") && strcmp(name, "..") && !strpbrk(name, "/\\:");
+}
+
+static void
+media_path(char *out, const char *name)
+{
+    path_append_filename(out, usr_path, MEDIA_DIR);
+    if (name) {
+        path_slash(out);
+        strcat(out, name);
+    }
+}
+
+/* media remove <name> */
+static void
+cmd_media_remove(const char *name)
+{
+    char path[1024 + MEDIA_NAME_MAX + 2];
+
+    if (!media_name_ok(name)) {
+        respond_error("bad name");
+        return;
+    }
+    media_path(path, name);
+    if (remove(path))
+        respond_error(strerror(errno));
+    else
+        respond_ok_time();
+}
+
+static int write_all(sock_t fd, const char *buf, size_t len);
+
+static const char *
+media_why(char *why, const char *what)
+{
+    snprintf(why, 256, "%s: %s", what, strerror(errno));
+    return why;
+}
+
+/* The client's next bytes, or <= 0 once it's gone or we're closing. A shutdown() from another
+   thread doesn't wake a blocking recv() on Winsock, so automation_close() would wait for as long
+   as the client stays connected: there, wait in short steps and look at the flag. */
+static int
+client_recv(char *buf, int len)
+{
+#ifdef _WIN32
+    for (;;) {
+        fd_set         rd;
+        struct timeval tv = { 0, 100000 };
+        int            r;
+
+        if (!enabled)
+            return 0;
+        FD_ZERO(&rd);
+        FD_SET(client_fd, &rd);
+        r = select(0, &rd, NULL, NULL, &tv);
+        if (r < 0)
+            return r;
+        if (r > 0)
+            break;
+    }
+#endif
+    return recv(client_fd, buf, len, 0);
+}
+
+/* media put <name> <bytes>, then the bytes: runs on the listener thread,
+   which takes them off the connection itself, while the machine runs on.
+   `buf` holds the `have` bytes that arrived with the request line; *used
+   is set to how many of them were the file's. Returns 0 if the connection
+   must close: it ended early, or the size was unreadable, so the bytes
+   that follow can't be told apart from the next request. */
+static int
+media_put(const char *args, const char *buf, size_t have, size_t *used)
+{
+    static char        chunk[65536];
+    char               name[MEDIA_NAME_MAX + 1];
+    char               path[1024 + MEDIA_NAME_MAX + 2];
+    char               part[sizeof(path) + 5];
+    const char        *sp = strchr(args, ' ');
+    const char        *err = NULL;
+    char              *end;
+    unsigned long long size;
+    unsigned long long left;
+    size_t             n;
+    FILE              *fp = NULL;
+    strbuf_t           sb  = { 0 };
+    int                ret = 1;
+    char               why[256]; /* err, with the system's reason */
+
+    *used = 0;
+    if (!sp || ((size_t) (sp - args) > MEDIA_NAME_MAX) || (sp[1] < '0') || (sp[1] > '9')) {
+        static const char usage[] = "{\"ok\":false,\"error\":\"usage: media put <name> <bytes>, then the bytes\"}\n";
+        write_all(client_fd, usage, strlen(usage));
+        return 0;
+    }
+    size = strtoull(sp + 1, &end, 0);
+    if (*end) {
+        static const char usage[] = "{\"ok\":false,\"error\":\"usage: media put <name> <bytes>, then the bytes\"}\n";
+        write_all(client_fd, usage, strlen(usage));
+        return 0;
+    }
+    memcpy(name, args, sp - args);
+    name[sp - args] = '\0';
+
+    if (!media_name_ok(name))
+        err = "bad name: it must not hold '/', '\\' or ':', nor be '.' or '..'";
+    else {
+        media_path(path, NULL);
+        if (!plat_dir_check(path) && plat_dir_create(path))
+            err = "cannot create the " MEDIA_DIR " directory";
+        else {
+            media_path(path, name);
+            snprintf(part, sizeof(part), "%s.part", path);
+            if (!(fp = plat_fopen(part, "wb")))
+                err = media_why(why, "cannot create the file");
+        }
+    }
+
+    /* Take all the bytes, even when they can't be kept, so the next request
+       is read from the right place. */
+    left = size;
+    n    = (have < left) ? have : (size_t) left;
+    if (fp && n && (fwrite(buf, 1, n, fp) != n))
+        err = media_why(why, "cannot write the file");
+    *used = n;
+    left -= n;
+    while (left) {
+        int r = client_recv(chunk, (int) ((left < sizeof(chunk)) ? left : sizeof(chunk)));
+        if (r <= 0) {
+#ifndef _WIN32
+            if ((r < 0) && (errno == EINTR))
+                continue;
+#endif
+            ret = 0;
+            err = "the connection closed";
+            break;
+        }
+        if (fp && !err && (fwrite(chunk, 1, r, fp) != (size_t) r))
+            err = media_why(why, "cannot write the file");
+        left -= r;
+    }
+
+    if (fp) {
+        if (fclose(fp) && !err)
+            err = media_why(why, "cannot write the file");
+        if (err)
+            remove(part);
+        else {
+            /* Replace the old file only when the new one is complete. POSIX
+               rename() replaces it in one step; Windows' won't replace. */
+#ifdef _WIN32
+            remove(path);
+#endif
+            if (rename(part, path)) {
+                err = media_why(why, "cannot replace the file");
+                remove(part);
+            }
+        }
+    }
+    if (!ret)
+        return 0;
+
+    if (err) {
+        sb_printf(&sb, "{\"ok\":false,\"error\":");
+        sb_json_string(&sb, err);
+    } else {
+        automation_log("Automation: received %llu bytes as %s\n", size, path);
+        sb_printf(&sb, "{\"ok\":true,\"bytes\":%llu,\"path\":", size);
+        sb_json_string(&sb, path);
+    }
+    sb_printf(&sb, "}\n");
+    ret = write_all(client_fd, sb.buf, sb.len);
+    free(sb.buf);
+    return ret;
+}
+
 static void
 handle_request(char *line)
 {
@@ -1415,19 +2157,37 @@ handle_request(char *line)
         return;
     }
 
+    /* Commands that consume emulated time can't run while the guest sleeps. */
+    if ((!strcmp(argv[0], "step") || !strcmp(argv[0], "wait") || !strcmp(argv[0], "key")) &&
+        (runctl_pause_reasons() & RUN_PAUSE_SLEEP)) {
+        respond_error("the guest is asleep; send wake first");
+        complete();
+        return;
+    }
+
     if (!strcmp(argv[0], "status")) {
         int mode = peek_phys(0x449);
         resp.len = 0;
         sb_printf(&resp, "{\"ok\":true,\"protocol\":%d,\"version\":", AUTOMATION_PROTOCOL);
         sb_json_string(&resp, EMU_VERSION_FULL);
-        sb_printf(&resp, ",\"ms\":%llu,\"frames\":%llu,\"held\":%s,\"paused\":%s,\"ff\":%s,\"w\":%d,\"h\":%d,\"bios_mode\":%d,\"quantum_ms\":%d}",
-                  (unsigned long long) emu_ms, (unsigned long long) frame_count, held ? "true" : "false",
-                  dopause ? "true" : "false", fast_forward ? "true" : "false", frame_w, frame_h, mode, force_10ms ? 10 : 1);
+        sb_printf(&resp, ",\"ms\":%llu,\"frames\":%llu,\"held\":%s,\"paused\":%s,\"ff\":%s,\"w\":%d,\"h\":%d,\"bios_mode\":%d,\"quantum_ms\":%d,\"reasons_back\":",
+                  (unsigned long long) emu_ms, (unsigned long long) frame_count, is_held() ? "true" : "false",
+                  dopause ? "true" : "false", (runctl_mode() == RUN_MODE_FAST) ? "true" : "false", frame_w, frame_h, mode, force_10ms ? 10 : 1);
+        sb_pause_reasons(&resp, reasons_back);
+        sb_printf(&resp, "}");
     } else if (!strcmp(argv[0], "hold")) {
-        held = 1;
+        hold();
         respond_ok_time();
     } else if (!strcmp(argv[0], "release")) {
-        held = 0;
+        release();
+        respond_ok_time();
+        resp.len--; /* reopen the object */
+        sb_printf(&resp, ",\"reasons_back\":");
+        sb_pause_reasons(&resp, reasons_back);
+        sb_printf(&resp, "}");
+    } else if (!strcmp(argv[0], "wake") && (argc == 1)) {
+        /* Wake a guest from an ACPI sleeping state, as the user's Resume does. */
+        runctl_resume(RUN_PAUSE_SLEEP);
         respond_ok_time();
     } else if (!strcmp(argv[0], "ff") && (argc <= 2)) {
         /* ff [on|off]: fast forward, as the menu's; with no argument, what
@@ -1436,17 +2196,19 @@ handle_request(char *line)
             respond_error("ff takes on or off");
         } else {
             if (argc == 2)
-                plat_fast_forward(!strcmp(argv[1], "on"));
+                runctl_set_mode(!strcmp(argv[1], "on") ? RUN_MODE_FAST : RUN_MODE_REALTIME);
             resp.len = 0;
             sb_printf(&resp, "{\"ok\":true,\"ff\":%s,\"ms\":%llu,\"frames\":%llu,\"held\":%s}",
-                      fast_forward ? "true" : "false", (unsigned long long) emu_ms,
-                      (unsigned long long) frame_count, held ? "true" : "false");
+                      (runctl_mode() == RUN_MODE_FAST) ? "true" : "false", (unsigned long long) emu_ms,
+                      (unsigned long long) frame_count, is_held() ? "true" : "false");
         }
-    } else if (!strcmp(argv[0], "step") && (argc == 2)) {
+    } else if (!strcmp(argv[0], "step") && ((argc == 2) || ((argc == 3) && !strcmp(argv[2], "paced")))) {
+        /* step <ms> [paced]: from held, unpaced unless paced, when it follows ff. */
         uint64_t ms = strtoull(argv[1], NULL, 0);
         if (!ms) {
             respond_ok_time();
         } else {
+            cmd_paced = (argc == 3);
             begin_timed(CMD_STEP, ms);
             return; /* completed by automation_quantum() */
         }
@@ -1482,6 +2244,24 @@ handle_request(char *line)
         return;
     } else if (!strcmp(argv[0], "audio") && (argc >= 2)) {
         handle_audio(argc, argv, rest);
+    } else if (!strcmp(argv[0], "wait") && (argc >= 6) && !strcmp(argv[1], "serial")) {
+        /* wait serial <timeout_ms> <port> <from> <text...>: run until <text>
+           is in what the guest sent on the port, from position <from> on. */
+        serial_port_state_t *s = serial_arg(argv[3], &wait_port);
+        if (s) {
+            strncpy(wait_text, rest[5], sizeof(wait_text) - 1);
+            wait_scan = strtoull(argv[4], NULL, 0);
+            begin_timed(CMD_WAIT_SERIAL, strtoull(argv[2], NULL, 0));
+            if (wait_satisfied())
+                end_timed(1);
+            return;
+        }
+    } else if (!strcmp(argv[0], "serial") && (argc >= 3) && (argc <= 5) && !strcmp(argv[1], "read")) {
+        cmd_serial_read(argc, argv);
+    } else if (!strcmp(argv[0], "serial") && (argc == 4) && !strcmp(argv[1], "write")) {
+        cmd_serial_write(argv);
+    } else if (!strcmp(argv[0], "serial") && (argc == 7) && !strcmp(argv[1], "lines")) {
+        cmd_serial_lines(argv);
     } else if (!strcmp(argv[0], "key") && (argc >= 3)) {
         /* key down|up <scancode>... ; scancodes in 86Box form, 0x1xx = E0 prefix.
            Events are delivered KEY_GAP_MS apart; the reply comes once the last
@@ -1628,34 +2408,138 @@ handle_request(char *line)
         cmd_info();
     } else if (!strcmp(argv[0], "text")) {
         cmd_text();
-    } else if (!strcmp(argv[0], "memr") && (argc == 3)) {
+    } else if (!strcmp(argv[0], "memr") && (argc >= 3) && (argc <= 5)) {
         uint32_t addr = strtoul(argv[1], NULL, 0);
         int      len  = atoi(argv[2]);
+        int      view;
+        int      width;
+        int      i;
         uint8_t *buf;
-        if ((len <= 0) || (len > MEM_MAX)) {
-            respond_error("length out of range");
+        if (!mem_options(argc, argv, &view, &width)) {
+            respond_error("options are a view (bus, cpu, normal, smm, linear) and a width (1, 2, 4)");
+        } else if ((len <= 0) || (len > MEM_MAX) || (len % width)) {
+            respond_error("length out of range, or not a multiple of the width");
         } else {
             buf = malloc(len);
-            for (int i = 0; i < len; i++)
-                buf[i] = peek_phys(addr + i);
-            resp.len = 0;
-            sb_printf(&resp, "{\"ok\":true,\"addr\":%u,\"data\":\"", addr);
-            sb_hex(&resp, buf, len);
-            sb_printf(&resp, "\"}");
+            for (i = 0; i < len; i += width) {
+                uint32_t val;
+                if (!mem_access(view, addr + i, width, 0, &val))
+                    break;
+                for (int j = 0; j < width; j++)
+                    buf[i + j] = val >> (j << 3);
+            }
+            if (i < len) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "no page at linear 0x%08X", addr + i);
+                respond_error(msg);
+            } else {
+                resp.len = 0;
+                sb_printf(&resp, "{\"ok\":true,\"addr\":%u,\"data\":\"", addr);
+                sb_hex(&resp, buf, len);
+                sb_printf(&resp, "\"}");
+            }
             free(buf);
         }
-    } else if (!strcmp(argv[0], "memw") && (argc == 3)) {
+    } else if (!strcmp(argv[0], "memw") && (argc >= 3) && (argc <= 5)) {
         uint32_t addr = strtoul(argv[1], NULL, 0);
         uint8_t *buf  = malloc(strlen(argv[2]) / 2 + 1);
         int      len  = parse_hex_bytes(argv[2], buf, strlen(argv[2]) / 2 + 1);
-        if (len <= 0) {
-            respond_error("bad hex bytes");
+        int      view;
+        int      width;
+        int      i;
+        if (!mem_options(argc, argv, &view, &width)) {
+            respond_error("options are a view (bus, cpu, normal, smm, linear) and a width (1, 2, 4)");
+        } else if ((len <= 0) || (len % width)) {
+            respond_error("bad hex bytes, or not a multiple of the width");
         } else {
-            for (int i = 0; i < len; i++)
-                poke_phys(addr + i, buf[i]);
-            respond_ok_time();
+            for (i = 0; i < len; i += width) {
+                uint32_t val = 0;
+                for (int j = 0; j < width; j++)
+                    val |= (uint32_t) buf[i + j] << (j << 3);
+                if (!mem_access(view, addr + i, width, 1, &val))
+                    break;
+            }
+            if (i < len) {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "no page at linear 0x%08X; %d bytes written", addr + i, i);
+                respond_error(msg);
+            } else
+                respond_ok_time();
         }
         free(buf);
+    } else if (!strcmp(argv[0], "ior") && ((argc == 3) || (argc == 4))) {
+        uint32_t port  = strtoul(argv[1], NULL, 0);
+        int      width = atoi(argv[2]);
+        int      count = (argc == 4) ? atoi(argv[3]) : 1;
+        if ((port > 0xffff) || ((width != 1) && (width != 2) && (width != 4)) || (count <= 0) || ((count * width) > MEM_MAX)) {
+            respond_error("port, width (1, 2, 4) or count out of range");
+        } else {
+            int saved = cycles;
+            resp.len  = 0;
+            sb_printf(&resp, "{\"ok\":true,\"port\":%u,\"values\":[", port);
+            /* Successive ports, as INS with the direction flag clear. */
+            for (int i = 0; i < count; i++) {
+                uint16_t p = port + (i * width);
+                uint32_t v = (width == 4) ? inl(p) : ((width == 2) ? inw(p) : inb(p));
+                sb_printf(&resp, "%s%u", i ? "," : "", v);
+            }
+            sb_printf(&resp, "]}");
+            cycles = saved;
+        }
+    } else if (!strcmp(argv[0], "iow") && (argc >= 4)) {
+        uint32_t port  = strtoul(argv[1], NULL, 0);
+        int      width = atoi(argv[2]);
+        if ((port > 0xffff) || ((width != 1) && (width != 2) && (width != 4))) {
+            respond_error("port or width (1, 2, 4) out of range");
+        } else {
+            int saved = cycles;
+            /* Each value to the next port up, as OUTS would. A request
+               holds at most 13 values; send more requests for more. */
+            for (int i = 3; i < argc; i++) {
+                uint16_t p = port + ((i - 3) * width);
+                uint32_t v = strtoul(argv[i], NULL, 0);
+                if (width == 4)
+                    outl(p, v);
+                else if (width == 2)
+                    outw(p, v);
+                else
+                    outb(p, v);
+            }
+            cycles = saved;
+            respond_ok_time();
+        }
+    } else if ((!strcmp(argv[0], "pcir") && (argc >= 5) && (argc <= 7)) || (!strcmp(argv[0], "pciw") && ((argc == 6) || (argc == 7)))) {
+        int      write = !strcmp(argv[0], "pciw");
+        uint32_t bus   = strtoul(argv[1], NULL, 0);
+        uint32_t dev   = strtoul(argv[2], NULL, 0);
+        uint32_t func  = strtoul(argv[3], NULL, 0);
+        uint32_t reg   = strtoul(argv[4], NULL, 0);
+        uint8_t  buf[256];
+        int      len   = write ? parse_hex_bytes(argv[5], buf, sizeof(buf)) : ((argc >= 6) ? atoi(argv[5]) : 4);
+        int      width = (argc == 7) ? atoi(argv[6]) : 1;
+        int      present = 0;
+        if ((bus > 255) || (dev > 31) || (func > 7) || (reg > 255) || ((width != 1) && (width != 2) && (width != 4))) {
+            respond_error("bus, device, function, register or width (1, 2, 4) out of range");
+        } else if ((len <= 0) || ((reg + len) > 256) || (len % width)) {
+            respond_error("length past the 256-byte configuration space, or not a multiple of the width");
+        } else {
+            int saved = cycles;
+            for (int i = 0; i < len; i += width) {
+                if (write)
+                    present = pci_config_write(bus, dev, func, reg + i, width, buf + i);
+                else
+                    present = pci_config_read(bus, dev, func, reg + i, width, buf + i);
+            }
+            cycles = saved;
+            resp.len = 0;
+            sb_printf(&resp, "{\"ok\":true,\"present\":%s", present ? "true" : "false");
+            if (!write) {
+                sb_printf(&resp, ",\"data\":\"");
+                sb_hex(&resp, buf, len);
+                sb_printf(&resp, "\"");
+            }
+            sb_printf(&resp, "}");
+        }
     } else if (!strcmp(argv[0], "regs")) {
         static const char *names[8] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
         resp.len                    = 0;
@@ -1736,6 +2620,10 @@ handle_request(char *line)
             }
             sb_printf(&resp, "}");
         }
+    } else if (!strcmp(argv[0], "log") && (argc <= 3)) {
+        cmd_log(argc, argv);
+    } else if (!strcmp(argv[0], "media") && (argc == 3) && !strcmp(argv[1], "remove")) {
+        cmd_media_remove(argv[2]);
     } else if (!strcmp(argv[0], "fdd") && (argc >= 3)) {
         /* fdd load <drive> <path> | fdd eject <drive> */
         int id = atoi(argv[2]);
@@ -1746,11 +2634,21 @@ handle_request(char *line)
             ui_sb_update_icon_state(SB_FLOPPY | id, 1);
             respond_ok_time();
         } else if (!strcmp(argv[1], "load") && (argc >= 4)) {
-            fdd_close(&drives[id]);
-            drives[id].read_only = 0;
-            fdd_load(&drives[id], rest[3]);
-            ui_sb_update_icon_state(SB_FLOPPY | id, drives[id].image_path[0] ? 0 : 1);
-            respond_ok_time();
+            char *path = rest[3];
+            const int wp = !strncmp(path, "wp://", 5);
+            if (fat_image_is_source(path + wp * 5)) {
+                int left_out = 0;
+                if (fdd_mount_folder(&drives[id], path + wp * 5, wp, &left_out) == FAT_IMAGE_OK)
+                    respond_ok_left_out(left_out);
+                else
+                    respond_error("could not build a floppy from the folder or archive");
+            } else {
+                fdd_close(&drives[id]);
+                drives[id].read_only = 0;
+                fdd_load(&drives[id], path);
+                ui_sb_update_icon_state(SB_FLOPPY | id, drives[id].image_path[0] ? 0 : 1);
+                respond_ok_time();
+            }
         } else
             respond_error("usage: fdd load <drive> <path> | fdd eject <drive>");
     } else if (!strcmp(argv[0], "cd") && (argc >= 3)) {
@@ -1779,6 +2677,120 @@ handle_request(char *line)
                 respond_error("cannot load the image; the log says why");
         } else
             respond_error("usage: cd load <drive> <path> | cd eject <drive>");
+    } else if (!strcmp(argv[0], "rdisk") && (argc >= 3)) {
+        /* rdisk load <drive> <path> | rdisk eject <drive> */
+        int      id  = atoi(argv[2]);
+        rdisk_t *dev = ((id >= 0) && (id < RDISK_NUM)) ? (rdisk_t *) rdisk_drives[id].priv : NULL;
+        if (!dev) {
+            respond_error("bad drive");
+        } else if (!strcmp(argv[1], "eject")) {
+            rdisk_disk_close(dev);
+            rdisk_drives[id].image_path[0] = 0;
+            ui_sb_update_icon_state(SB_RDISK | id, 1);
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "load") && (argc >= 4)) {
+            char     *path      = rest[3];
+            int       wp        = !strncmp(path, "wp://", 5);
+            int       was_empty = rdisk_is_empty(id);
+            int       result    = FAT_IMAGE_OK;
+            int       left_out  = 0;
+            rdisk_disk_close(dev);
+            rdisk_drives[id].read_only = wp;
+            if (fat_image_is_source(path + wp * 5))
+                result = rdisk_mount_folder(dev, path, 1, &left_out);
+            else
+                rdisk_load(dev, path, 1);
+            /* Signal media change to the emulated machine. */
+            rdisk_insert(dev);
+            if (was_empty)
+                rdisk_insert(dev);
+            ui_sb_update_icon_state(SB_RDISK | id, rdisk_drives[id].fp == NULL);
+            if (result != FAT_IMAGE_OK)
+                respond_error("could not build a removable disk from the folder or archive");
+            else if (rdisk_drives[id].fp)
+                respond_ok_left_out(left_out);
+            else
+                respond_error("cannot load the image; the log says why");
+        } else
+            respond_error("usage: rdisk load <drive> <path> | rdisk eject <drive>");
+    } else if (!strcmp(argv[0], "mo") && (argc >= 3)) {
+        /* mo load <drive> <path> | mo eject <drive> */
+        int   id  = atoi(argv[2]);
+        mo_t *dev = ((id >= 0) && (id < MO_NUM)) ? (mo_t *) mo_drives[id].priv : NULL;
+        if (!dev) {
+            respond_error("bad drive");
+        } else if (!strcmp(argv[1], "eject")) {
+            mo_disk_close(dev);
+            mo_drives[id].image_path[0] = 0;
+            ui_sb_update_icon_state(SB_MO | id, 1);
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "load") && (argc >= 4)) {
+            char *path      = rest[3];
+            int   wp        = !strncmp(path, "wp://", 5);
+            int   was_empty = mo_is_empty(id);
+            int   result    = FAT_IMAGE_OK;
+            int   left_out  = 0;
+            mo_disk_close(dev);
+            mo_drives[id].read_only = wp;
+            if (fat_image_is_source(path + wp * 5))
+                result = mo_mount_folder(dev, path, 1, &left_out);
+            else
+                mo_load(dev, path, 1);
+            /* Signal media change to the emulated machine. */
+            mo_insert(dev);
+            if (was_empty)
+                mo_insert(dev);
+            ui_sb_update_icon_state(SB_MO | id, mo_drives[id].fp == NULL);
+            if (result != FAT_IMAGE_OK)
+                respond_error("could not build an M.O. disk from the folder or archive");
+            else if (mo_drives[id].fp)
+                respond_ok_left_out(left_out);
+            else
+                respond_error("cannot load the image; the log says why");
+        } else
+            respond_error("usage: mo load <drive> <path> | mo eject <drive>");
+    } else if (!strcmp(argv[0], "usb") && (argc >= 2)) {
+        /* usb ports | usb plug <port> <path> | usb unplug <port> */
+        if (!strcmp(argv[1], "ports")) {
+            usb_port_info_t ports[USB_PORTS_MAX];
+            int             n = usb_ports_get(ports, USB_PORTS_MAX);
+            static const char *states[] = { "empty", "flash", "device", "off" };
+            respond_ok_time();
+            resp.len--; /* reopen the object */
+            sb_printf(&resp, ",\"ports\":[");
+            for (int k = 0; k < n; k++) {
+                sb_printf(&resp, "%s{\"port\":", k ? "," : "");
+                sb_json_string(&resp, ports[k].label);
+                sb_printf(&resp, ",\"state\":\"%s\"", ((ports[k].state >= 0) && (ports[k].state < 4)) ? states[ports[k].state] : "?");
+                if (ports[k].state == USB_PORT_FLASH) {
+                    sb_printf(&resp, ",\"image\":");
+                    sb_json_string(&resp, ports[k].image);
+                    sb_printf(&resp, ",\"wp\":%s,\"online\":%s", ports[k].wp ? "true" : "false", ports[k].online ? "true" : "false");
+                } else if (ports[k].state == USB_PORT_DEVICE) {
+                    sb_printf(&resp, ",\"device\":");
+                    sb_json_string(&resp, ports[k].name);
+                }
+                sb_printf(&resp, "}");
+            }
+            sb_printf(&resp, "]}");
+        } else if (!strcmp(argv[1], "unplug") && (argc >= 3)) {
+            usb_port_flash_want(argv[2], NULL, 0);
+            respond_ok_time();
+        } else if (!strcmp(argv[1], "plug") && (argc >= 4)) {
+            char *path     = rest[3];
+            int   wp       = !strncmp(path, "wp://", 5);
+            int   left_out = 0;
+            int   result   = FAT_IMAGE_OK;
+            if (fat_image_is_source(path + wp * 5))
+                result = usb_flash_prepare_folder(path + wp * 5, &left_out);
+            if (result != FAT_IMAGE_OK) {
+                respond_error("could not build a flash drive from the folder or archive");
+            } else {
+                usb_port_flash_want(argv[2], path + wp * 5, wp);
+                respond_ok_left_out(left_out);
+            }
+        } else
+            respond_error("usage: usb ports | usb plug <port> <path> | usb unplug <port>");
     } else if (!strcmp(argv[0], "reset") && (argc == 2) && !strcmp(argv[1], "hard")) {
         pc_reset_hard();
         respond_ok_time();
@@ -1793,10 +2805,9 @@ handle_request(char *line)
     } else if (!strcmp(argv[0], "quit") && (argc == 2) && !strcmp(argv[1], "soft")) {
         respond_ok_time();
         complete();
-        if (acpi_enabled)
-            acpi_pwrbut_pressed = 1;
-        else if (device_has_power_button())
-            device_power_button();
+        /* Commands run on the CPU thread, at a safe point (automation_poll()). */
+        if (machine_power_button_type() >= 0)
+            machine_power_button_press();
         else
             plat_power_off();
         return;
@@ -1816,14 +2827,11 @@ automation_poll(void)
     handle_request(req_line);
 }
 
-int
-automation_run_state(void)
+static int
+cmd_is_wait(void)
 {
-    if (!enabled)
-        return AUTOMATION_FREE;
-    if (cmd != CMD_NONE)
-        return cmd_was_held ? AUTOMATION_RUN : AUTOMATION_FREE;
-    return held ? AUTOMATION_HOLD : AUTOMATION_FREE;
+    return (cmd == CMD_WAIT_TEXT) || (cmd == CMD_WAIT_MEM) || (cmd == CMD_WAIT_SOUND) || (cmd == CMD_WAIT_SILENCE) ||
+           (cmd == CMD_WAIT_SERIAL);
 }
 
 void
@@ -1838,8 +2846,7 @@ automation_quantum(void)
     static uint64_t last_tsc;
     if ((gdbstub_step != GDBSTUB_EXEC) && (tsc == last_tsc)) {
         if (cmd != CMD_NONE)
-            end_timed_stopped(((cmd == CMD_WAIT_TEXT) || (cmd == CMD_WAIT_MEM) || (cmd == CMD_WAIT_SOUND) ||
-                               (cmd == CMD_WAIT_SILENCE)) ? 0 : -1, "debugger");
+            end_timed_stopped(cmd_is_wait() ? 0 : -1, "debugger");
         return;
     }
     last_tsc = tsc;
@@ -1847,19 +2854,15 @@ automation_quantum(void)
 
     emu_ms += force_10ms ? 10 : 1;
 
-    /* Speed while running, held steps included: emulated vs host time per
-       emulated second. Wall time spent held between requests is excluded. */
-    if (!speed_wall_start || (emu_ms - speed_emu_start) > 1000) {
-        speed_wall_start = plat_get_ticks();
-        speed_emu_start  = emu_ms;
-    } else if ((emu_ms - speed_emu_start) == 1000) {
-        uint32_t wall    = plat_get_ticks() - speed_wall_start;
-        speed_percent    = wall ? (int) (100000 / wall) : -1;
-        speed_wall_start = 0;
-    }
-
     if (cmd == CMD_NONE)
         return;
+
+    /* The guest went to sleep: no emulated time passes until something
+       wakes it, so the command could never end. */
+    if (runctl_pause_reasons() & RUN_PAUSE_SLEEP) {
+        end_timed_stopped(cmd_is_wait() ? 0 : -1, "sleep");
+        return;
+    }
 
     if (cmd == CMD_KEYS) {
         if (emu_ms < key_next_ms)
@@ -1871,7 +2874,7 @@ automation_quantum(void)
         keyboard_input(key_queue[key_head].down, key_queue[key_head].scan);
         key_head++;
         key_next_ms = emu_ms + KEY_GAP_MS;
-    } else if ((cmd == CMD_WAIT_TEXT) || (cmd == CMD_WAIT_MEM)) {
+    } else if ((cmd == CMD_WAIT_TEXT) || (cmd == CMD_WAIT_MEM) || (cmd == CMD_WAIT_SERIAL)) {
         if (wait_satisfied())
             end_timed(1);
         else if (emu_ms >= cmd_deadline)
@@ -1941,7 +2944,7 @@ automation_thread(UNUSED(void *priv))
 
         while (enabled) {
             char *nl;
-            int   n = recv(client_fd, inbuf + inlen, (int) (sizeof(inbuf) - 1 - inlen), 0);
+            int   n = client_recv(inbuf + inlen, (int) (sizeof(inbuf) - 1 - inlen));
             if (n <= 0) {
 #ifndef _WIN32
                 if ((n < 0) && (errno == EINTR))
@@ -1976,19 +2979,30 @@ automation_thread(UNUSED(void *priv))
                     static const char ok[] = "{\"ok\":true,\"auth\":true}\n";
                     if (!write_all(client_fd, ok, strlen(ok)))
                         goto disconnect;
+                } else if (!strncmp(inbuf, "media put ", 10)) {
+                    /* The file's bytes follow the line. */
+                    size_t used;
+                    if (!media_put(inbuf + 10, nl + 1, inlen - linelen - 1, &used))
+                        goto disconnect;
+                    linelen += used;
                 } else {
+                    if (!enabled)
+                        goto disconnect;
                     strncpy(req_line, inbuf, sizeof(req_line) - 1);
                     req_line[sizeof(req_line) - 1] = '\0';
                     thread_reset_event(req_done);
                     atomic_store(&req_pending, 1);
-                    thread_wait_event(req_done, -1);
+                    /* Closing (on a fatal error, say) wakes us without a reply; if its wake-up came
+                       just before the reset above, the flag still says so. */
+                    while (enabled && thread_wait_event(req_done, 100))
+                        ;
 
-                    if (!write_all(client_fd, resp.buf, resp.len) || !write_all(client_fd, "\n", 1))
+                    if (!enabled || !write_all(client_fd, resp.buf, resp.len) || !write_all(client_fd, "\n", 1))
                         goto disconnect;
                 }
 
                 inlen -= linelen + 1;
-                memmove(inbuf, nl + 1, inlen);
+                memmove(inbuf, inbuf + linelen + 1, inlen);
             }
 
             if (inlen >= (sizeof(inbuf) - 1)) {
@@ -1997,7 +3011,25 @@ automation_thread(UNUSED(void *priv))
             }
         }
 disconnect:
+        if (fatal_msg[0]) {
+            /* The reply to a request still waiting, or news for an idle client. */
+            strbuf_t sb = { 0 };
+            sb_printf(&sb, "{\"ok\":false,\"fatal\":true,\"error\":");
+            sb_json_string(&sb, fatal_msg);
+            sb_printf(&sb, "}\n");
+            write_all(client_fd, sb.buf, sb.len);
+            free(sb.buf);
+        }
         automation_log("Automation: client disconnected\n");
+        /* Abort a command left running on the CPU thread, between quanta,
+           and wait for it before taking the next client, whose requests the
+           CPU thread could otherwise handle first. */
+        if (enabled) {
+            atomic_store(&disconnect_pending, 1);
+            runctl_call(disconnected, NULL);
+            while (enabled && atomic_load(&disconnect_pending))
+                plat_delay_ms(1);
+        }
         sock_close(client_fd);
         client_fd = SOCK_INVALID;
     }
@@ -2236,18 +3268,19 @@ automation_init(void)
     req_done    = thread_create_event();
     frame_mutex = thread_create_mutex();
     aud_mutex   = thread_create_mutex();
-    held        = automation_start_held;
     enabled     = 1;
+    if (automation_start_held)
+        hold();
 
     listen_thread = thread_create_named(automation_thread, NULL, "automation");
     if (use_tcp && automation_insecure)
         pclog("Automation: listening on tcp:%s:%s (insecure: no token)%s\n", tcp_host, tcp_port,
-              held ? " (held)" : "");
+              automation_start_held ? " (held)" : "");
     else if (use_tcp)
         pclog("Automation: listening on tcp:%s:%s (token %.8s..., in %s)%s\n", tcp_host, tcp_port, token,
-              automation_token_file, held ? " (held)" : "");
+              automation_token_file, automation_start_held ? " (held)" : "");
     else
-        pclog("Automation: listening on unix:%s%s\n", unix_path, held ? " (held)" : "");
+        pclog("Automation: listening on unix:%s%s\n", unix_path, automation_start_held ? " (held)" : "");
 }
 
 void
@@ -2263,7 +3296,8 @@ automation_close(void)
     sock_close(listen_fd);
     listen_fd = SOCK_INVALID;
     if (client_fd != SOCK_INVALID)
-        shutdown(client_fd, SOCK_SHUT_RW);
+        /* After a fatal error, leave the listener the way out, to send it. */
+        shutdown(client_fd, fatal_msg[0] ? SOCK_SHUT_RD : SOCK_SHUT_RW);
     /* Release a listener that is waiting on the CPU thread, then let it finish. */
     thread_set_event(req_done);
     thread_wait(listen_thread);
@@ -2274,4 +3308,14 @@ automation_close(void)
 #endif
     if (use_tcp)
         remove(automation_token_file);
+}
+
+void
+automation_fatal(const char *msg)
+{
+    if (!enabled)
+        return;
+
+    snprintf(fatal_msg, sizeof(fatal_msg), "%s", msg);
+    automation_close();
 }
