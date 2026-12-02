@@ -25,6 +25,8 @@ jobs:
               rm -rf deps/build; touch deps/done
             fi
             ls deps/lib
+            # the libraries built here, before the toolchain own ones
+            export PKG_CONFIG_PATH=/src/deps/lib/pkgconfig
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON \
               -DCMAKE_PREFIX_PATH=/src/deps -DCMAKE_FIND_ROOT_PATH=/src/deps \

@@ -29,7 +29,9 @@ build() {
 
 clone https://github.com/madler/zlib zlib v1.3.1
 build zlib -DZLIB_BUILD_EXAMPLES=OFF
-rm -f "$PREFIX"/lib/libz.so*
+# only the static library, under the name FindZLIB looks for
+rm -f "$PREFIX"/lib/libz.so* "$PREFIX"/lib/libzlib.so*
+[ -f "$PREFIX/lib/libzlibstatic.a" ] && mv "$PREFIX/lib/libzlibstatic.a" "$PREFIX/lib/libz.a"
 
 clone https://github.com/pnggroup/libpng libpng v1.6.44
 build libpng -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF \
