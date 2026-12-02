@@ -16,6 +16,8 @@ struct ifaddrs {
 	} ifa_ifu;
 	void* ifa_data;
 };
+#define ifa_broadaddr ifa_ifu.ifu_broadaddr
+#define ifa_dstaddr ifa_ifu.ifu_dstaddr
 static inline int getifaddrs(struct ifaddrs** list)
 {
 	*list = 0;

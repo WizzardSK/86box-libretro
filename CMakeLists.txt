@@ -188,7 +188,8 @@ if(NINTENDO_SWITCH2)
     # (src/libretro/switch2/include), and POSIX names that -std=gnu
     # still hides there
     include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/switch2/include)
-    add_compile_definitions(_GNU_SOURCE)
+    # __SWITCH2__ as switch2vars.sh has it in CPPFLAGS, which CMake does not read
+    add_compile_definitions(_GNU_SOURCE __SWITCH2__)
 endif()
 option(QT           "Use the Qt-based user interface"                            ON)
 option(SDL2         "Use SDL2 instead of SDL3"                                   OFF)
