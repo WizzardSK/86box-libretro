@@ -1,0 +1,56 @@
+# The Switch 2 (libounce) core, in the buildbot's public libounce image.
+name: switch 2
+
+on:
+  push:
+    branches: [switch2]
+  workflow_dispatch:
+
+jobs:
+  libounce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: switch2-deps-${{ hashFiles('src/libretro/switch2/build-deps.sh') }}
+      - name: Build
+        run: |
+          docker run --rm --user root -v "$PWD":/src -w /src reallibretroretroarch/libretro-build-libounce-devkitpro bash -c '
+            git config --global --add safe.directory "*"
+            export OUNCE_SHARED=1
+            source $DEVKITPRO/switch2vars.sh
+            if [ ! -f deps/done ]; then
+              src/libretro/switch2/build-deps.sh deps > deps.log 2>&1 || { grep -E "^==|rror" deps.log | tail -40; tail -40 deps.log; exit 1; }
+              rm -rf deps/build; touch deps/done
+            fi
+            ls deps/lib
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON \
+              -DCMAKE_PREFIX_PATH=/src/deps -DCMAKE_FIND_ROOT_PATH=/src/deps \
+              -DLIBRETRO=ON -DSWITCH2=ON -DRELEASE=ON -DDYNAREC=OFF > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
+            ninja -C build -k 0 86Box > make.log 2>&1; rc=$?
+            tail -1 make.log | cut -c1-200; grep -c "^FAILED" make.log
+            grep -E "error:" make.log | sed "s|/src/||" | sort | uniq -c | sort -rn | cut -c1-230 | head -150
+            grep -E "undefined reference" make.log | sed "s/.*undefined reference to //" | sort | uniq -c | sort -rn | head -80
+            [ $rc = 0 ] || exit $rc
+            T=$DEVKITPRO/devkitA64/bin/aarch64-none-elf; E=$(find build -name "86box_libretro*" -type f | head -1); echo "core: $E"
+            $T-readelf -dW $E | grep NEEDED
+            echo "retro_* exported:"; $T-nm -D --defined-only $E | grep -c " T retro_"
+            for l in $(find $DEVKITPRO/libounce $DEVKITPRO/portlibs/switch2 -name "libounce.so*" -o -name "libstdc++.so*"); do $T-nm -D --defined-only $l 2>/dev/null; done | sed "s/.* //;s/@.*//" | sort -u > have.txt
+            echo "MISSING-BEGIN"; $T-nm -D --undefined-only $E | grep " U " | sed "s/.* //;s/@.*//" | sort -u | comm -23 - have.txt | tee missing.txt; echo "MISSING-END"
+            [ ! -s missing.txt ] || exit 1
+            $DEVKITPRO/tools/bin/elf2nro $E 86box_libretro_libounce.nro && ls -la *.nro'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            deps.log
+            cfg.log
+            make.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 86box_libretro_libounce
+          path: 86box_libretro_libounce.nro

@@ -52,7 +52,11 @@ if(ENABLE_VSERVER_RARP)
 endif()
 
 find_package(PkgConfig REQUIRED)
-if(LIBRETRO)
+if(SWITCH2)
+    # Switch 2 (libounce): no glib for SLiRP; the NAT network is left out
+    # (src/libretro/switch2/lr_noslirp.c), the cards work without a host
+    list(REMOVE_ITEM net_sources net_slirp.c net_slirp_dhcp.c net_slirp_rarp.c)
+elseif(LIBRETRO)
     # The core is a single .so loaded into RetroArch: libslirp is seldom
     # installed where RetroArch runs, and the buildbot images have none, so
     # it is built into the core from src/libretro/deps/slirp. Its glib stays
@@ -130,7 +134,7 @@ if (UNIX AND NOT APPLE) # Support for TAP on Linux and BSD, supposedly.
 endif()
 
 add_library(net OBJECT ${net_sources})
-if(LIBRETRO)
+if(LIBRETRO AND NOT SWITCH2)
     # <slirp/libslirp.h> from the bundled copy
     target_link_libraries(net PRIVATE slirp_bundled)
 endif()

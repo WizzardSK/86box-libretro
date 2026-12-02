@@ -173,6 +173,7 @@ if(ENABLE_MODEM_RAW_CAPTURE AND NOT ENABLE_MODEM_LOG)
 endif()
 option(LIBASAN      "Enable compilation with the addresss sanitizer"             OFF)
 option(LIBRETRO     "Build the libretro core instead of an executable"           OFF)
+option(SWITCH2      "The libretro core for the Nintendo Switch 2 (libounce)"     OFF)
 if(LIBRETRO)
     # The core is its own frontend: no Qt, no SDL, no OS audio or MIDI backends
     set(QT OFF CACHE BOOL "" FORCE)

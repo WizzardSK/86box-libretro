@@ -9,6 +9,9 @@ add_library(plat OBJECT
     ../unix/dummy_floppy_ioctl.c
 )
 target_compile_definitions(plat PUBLIC _FILE_OFFSET_BITS=64)
+if(SWITCH2)
+    target_sources(plat PRIVATE switch2/lr_noslirp.c)
+endif()
 # Sockets, libraries and threads the way the standalone does them on each host
 if(WIN32)
     target_sources(plat PRIVATE ../qt/win_netsocket.c ../qt/win_dynld.c)
