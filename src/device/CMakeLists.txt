@@ -110,7 +110,8 @@ add_library(dev OBJECT
 
 add_subdirectory(modem)
 
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+# devkitA64 (Switch 2) has no libatomic; its GCC inlines the atomics on aarch64
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND NOT NINTENDO_SWITCH2)
     target_link_libraries(86Box atomic)
 endif()
 
