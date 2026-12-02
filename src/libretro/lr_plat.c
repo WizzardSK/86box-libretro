@@ -28,6 +28,8 @@
 #include <86box/hdd.h>
 #include <86box/path.h>
 #include <86box/plat.h>
+#include <86box/device.h>
+#include <86box/scsi_device.h>
 #include <86box/md.h>
 #include <86box/ui.h>
 #include <86box/version.h>
