@@ -34,6 +34,7 @@ jobs:
               -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON \
               -DCMAKE_PREFIX_PATH=/src/deps -DCMAKE_FIND_ROOT_PATH=/src/deps \
               -DPKG_CONFIG_EXECUTABLE=/usr/local/bin/switch2-pkg-config \
+              -DCMAKE_C_FLAGS="-I/src/deps/include -I/src/deps/include/freetype2" -DCMAKE_CXX_FLAGS="-I/src/deps/include -I/src/deps/include/freetype2" \
               -DLIBRETRO=ON -DRELEASE=ON -DDYNAREC=OFF > cfg.log 2>&1 || { tail -40 cfg.log; exit 1; }
             ninja -C build -k 0 86Box > make.log 2>&1; rc=$?
             tail -1 make.log | cut -c1-200; grep -c "^FAILED" make.log

@@ -183,6 +183,13 @@ if(LIBRETRO)
     set(SOUNDCANVAS OFF CACHE BOOL "" FORCE)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
+if(NINTENDO_SWITCH2)
+    # Switch 2 (libounce, newlib): the POSIX headers it lacks
+    # (src/libretro/switch2/include), and POSIX names that -std=gnu
+    # still hides there
+    include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src/libretro/switch2/include)
+    add_compile_definitions(_GNU_SOURCE)
+endif()
 option(QT           "Use the Qt-based user interface"                            ON)
 option(SDL2         "Use SDL2 instead of SDL3"                                   OFF)
 option(TIMING_TESTS "Build the headless CPU timing instruments and run them with ctest" OFF)

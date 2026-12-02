@@ -124,8 +124,8 @@ extern int stricmp(const char *s1, const char *s2);
 extern int strnicmp(const char *s1, const char *s2, size_t n);
 #endif
 
-#if (defined(__HAIKU__) || defined(__unix__) || defined(__APPLE__)) && !defined(__linux__)
-/* FreeBSD has largefile by default. */
+#if (defined(__HAIKU__) || defined(__unix__) || defined(__APPLE__) || defined(__SWITCH2__)) && !defined(__linux__)
+/* FreeBSD has largefile by default, and the Switch 2's newlib a 64-bit off_t. */
 #    define fopen64  fopen
 #    define fseeko64 fseeko
 #    define ftello64 ftello

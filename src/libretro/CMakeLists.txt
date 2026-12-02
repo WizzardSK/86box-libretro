@@ -10,7 +10,7 @@ add_library(plat OBJECT
 )
 target_compile_definitions(plat PUBLIC _FILE_OFFSET_BITS=64)
 if(NINTENDO_SWITCH2)
-    target_sources(plat PRIVATE switch2/lr_noslirp.c)
+    target_sources(plat PRIVATE switch2/lr_noslirp.c switch2/lr_mman.c switch2/lr_posix.c)
 endif()
 # Sockets, libraries and threads the way the standalone does them on each host
 if(WIN32)
