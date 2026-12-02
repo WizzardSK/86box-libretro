@@ -19,7 +19,6 @@ jobs:
         run: |
           docker run --rm --user root -v "$PWD":/src -w /src reallibretroretroarch/libretro-build-libounce-devkitpro bash -c '
             git config --global --add safe.directory "*"
-            export OUNCE_SHARED=1
             source $DEVKITPRO/switch2vars.sh
             if [ ! -f deps/done ]; then
               src/libretro/switch2/build-deps.sh deps > deps.log 2>&1 || { grep -E "^==|rror" deps.log | tail -40; tail -40 deps.log; exit 1; }
