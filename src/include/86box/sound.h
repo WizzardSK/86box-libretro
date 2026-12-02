@@ -52,6 +52,7 @@ extern const sound_backend_t sound_backend_audio4;
 extern const sound_backend_t sound_backend_openal;
 extern const sound_backend_t sound_backend_xaudio2;
 extern const sound_backend_t sound_backend_sndio;
+extern const sound_backend_t sound_backend_libretro; /* src/libretro/lr_sound.c */
 
 extern int                   sound_backend_current;
 

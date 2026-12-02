@@ -242,10 +242,10 @@ ui_confirm_unsupported_hardware(const ui_unsupported_hardware_t *items, int coun
     return 1;
 }
 
-void ui_sb_update_icon_state(UNUSED(int tag), UNUSED(int state)) { }
-void ui_sb_update_icon(UNUSED(int tag), UNUSED(int active)) { }
-void ui_sb_update_icon_write(UNUSED(int tag), UNUSED(int active)) { }
-void ui_sb_update_icon_wp(UNUSED(int tag), UNUSED(int state)) { }
+/* The status bar's icons are 86Box's own now (indicator.c); it says when they
+   change, and the run state and speed, through ui_notify(): nothing shows
+   them here */
+void ui_notify(UNUSED(int what)) { }
 void ui_sb_update_tip(UNUSED(int arg)) { }
 void ui_sb_update_panes(void) { }
 void ui_sb_update_text(void) { }

@@ -116,8 +116,9 @@ set_source_files_properties(
 set(SND_BACKEND_FOUND OFF)
 
 if(LIBRETRO)
-    # The libretro core mixes the sources itself (src/libretro/lr_sound.c),
-    # without a sound backend
+    # The libretro core's own backend mixes the sources for retro_run
+    # (src/libretro/lr_sound.c)
+    target_compile_definitions(snd PRIVATE SND_BACKEND_LIBRETRO)
 else()
 if(AUDIO4)
     target_sources(snd PRIVATE snd_backend_audio4.c)

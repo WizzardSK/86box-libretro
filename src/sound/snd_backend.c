@@ -32,6 +32,9 @@ typedef struct {
 static const SOUND_BACKEND sound_backends[] = {
     // clang-format off
     { &sound_backend_none                  },
+#ifdef SND_BACKEND_LIBRETRO
+    { &sound_backend_libretro              },
+#endif
 #ifdef SND_BACKEND_OPENAL
     { &sound_backend_openal                },
 #endif

@@ -17,8 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+/* MEDIA_NO_ARCHIVE: built without libarchive (the libretro core, whose
+   frontend unpacks archived content itself); nothing is an archive then. */
+#ifndef MEDIA_NO_ARCHIVE
 #include <archive.h>
 #include <archive_entry.h>
+#endif
 #ifdef _WIN32
 #    include <windows.h>
 #    include <io.h>
@@ -72,12 +76,14 @@ struct media_archive_t {
     int                     unreadable; /* some files could not be read */
 };
 
+#ifndef MEDIA_NO_ARCHIVE
 /* A header that can be read past, or the end of what can be read. */
 static int
 header_usable(int ret)
 {
     return (ret == ARCHIVE_OK) || (ret == ARCHIVE_WARN) || (ret == ARCHIVE_FAILED);
 }
+#endif
 
 /* Extensions handled as archives. Raw disk images are never matched, as
    libarchive would also read some of them (such as ISO 9660). */
@@ -102,6 +108,11 @@ match_extension(const char *extension, const char *const *list)
 int
 media_archive_is_archive(const char *path)
 {
+#ifdef MEDIA_NO_ARCHIVE
+    (void) path;
+    (void) match_extension;
+    return 0;
+#endif
     char *name = path_get_filename((char *) path);
     char *dot  = strrchr(name, '.');
     if (!dot || (dot == name))
@@ -161,6 +172,7 @@ media_temp_file_set_size(FILE *fp, uint64_t size)
 #endif
 }
 
+#ifndef MEDIA_NO_ARCHIVE
 static la_ssize_t
 archive_read_cb(UNUSED(struct archive *a), void *priv, const void **buffer)
 {
@@ -190,6 +202,8 @@ archive_skip_cb(UNUSED(struct archive *a), void *priv, la_int64_t request)
     return request;
 }
 
+#endif
+
 int
 media_codepage(void)
 {
@@ -211,6 +225,56 @@ media_codepage(void)
 #endif
     return 437;
 }
+
+#ifdef MEDIA_NO_ARCHIVE
+media_archive_t *
+media_archive_open(UNUSED(const char *path))
+{
+    return NULL;
+}
+
+void
+media_archive_close(UNUSED(media_archive_t *archive))
+{
+}
+
+media_archive_entry_t *
+media_archive_root(UNUSED(media_archive_t *archive))
+{
+    return NULL;
+}
+
+uint32_t
+media_archive_count(UNUSED(media_archive_t *archive))
+{
+    return 0;
+}
+
+int
+media_archive_unreadable(UNUSED(const media_archive_t *archive))
+{
+    return 1;
+}
+
+int
+media_archive_extract(UNUSED(media_archive_t *archive), UNUSED(media_archive_data_t callback), UNUSED(void *opaque))
+{
+    return 0;
+}
+
+int
+media_archive_extract_all(UNUSED(media_archive_t *archive))
+{
+    return 0;
+}
+
+int
+media_archive_read(UNUSED(media_archive_t *archive), UNUSED(const media_archive_entry_t *entry),
+                   UNUSED(uint64_t offset), UNUSED(void *buffer), UNUSED(size_t count))
+{
+    return 0;
+}
+#else
 
 /* Names not flagged as UTF-8 are listed in code page 437 first, as that gives back their bytes: archivers
    on Unix and macOS store UTF-8 names without the flag. Returns the name to use instead, or NULL to keep it:
@@ -748,3 +812,4 @@ media_archive_read(media_archive_t *archive, const media_archive_entry_t *entry,
     memset((uint8_t *) buffer + read, 0x00, count - read);
     return !ferror(archive->data);
 }
+#endif /* MEDIA_NO_ARCHIVE */
