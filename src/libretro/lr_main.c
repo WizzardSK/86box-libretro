@@ -23,6 +23,7 @@
 
 #include <86box/86box.h>
 #include <86box/runctl.h>
+#include <86box/sound.h>
 #include <86box/config.h>
 #include <86box/device.h>
 #include <86box/gameport.h>
@@ -647,6 +648,11 @@ retro_unload_game(void)
     /* as 86Box's CPU thread ends: queued requests run, the state is stopped */
     runctl_request_stop();
     runctl_thread_exiting();
+    /* The floppy and hard disk sound threads (sound.c): the standalone
+       never joins them, its exit ends them; in a core they would run on
+       after the core is unloaded (RetroArch crashed on close) */
+    sound_fdd_thread_end();
+    sound_hdd_thread_end();
     pc_close(NULL);
 }
 
