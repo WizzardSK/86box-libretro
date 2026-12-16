@@ -61,6 +61,13 @@ endif()
 set(THREADS_PREFER_PTHREAD_FLAG TRUE)
 find_package(Threads REQUIRED)
 target_link_libraries(86Box Threads::Threads m)
+# shm_open (Rendition JIT) is in librt before glibc 2.34, as on the buildbot's
+# Ubuntu 18.04 image
+include(CheckLibraryExists)
+check_library_exists(rt shm_open "" HAVE_LIBRT)
+if(HAVE_LIBRT)
+    target_link_libraries(86Box rt)
+endif()
 
 # Only the libretro API is exported: the emulator's own symbols stay inside the
 # core, so they cannot bind to a frontend's libraries of the same names
