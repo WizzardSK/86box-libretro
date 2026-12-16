@@ -39,6 +39,25 @@ add_library(ui OBJECT
     lr_disk.c
 )
 
+# The version RetroArch shows: upstream's version and the upstream commit this
+# core is merged to (upstream.version, updated with each merge), and this
+# repository's commit
+file(STRINGS "${CMAKE_SOURCE_DIR}/upstream.version" LR_UPSTREAM_COMMIT LIMIT_COUNT 1)
+string(SUBSTRING "${LR_UPSTREAM_COMMIT}" 0 7 LR_UPSTREAM_COMMIT)
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short=7 HEAD
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE LR_CORE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+endif()
+set_property(SOURCE lr_main.c APPEND PROPERTY COMPILE_DEFINITIONS
+    "LR_UPSTREAM_COMMIT=\"${LR_UPSTREAM_COMMIT}\"")
+if(LR_CORE_COMMIT)
+    set_property(SOURCE lr_main.c APPEND PROPERTY COMPILE_DEFINITIONS
+        "LR_CORE_COMMIT=\"${LR_CORE_COMMIT}\"")
+endif()
+
 set(THREADS_PREFER_PTHREAD_FLAG TRUE)
 find_package(Threads REQUIRED)
 target_link_libraries(86Box Threads::Threads m)

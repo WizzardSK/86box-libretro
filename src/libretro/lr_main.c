@@ -524,12 +524,22 @@ retro_api_version(void)
     return RETRO_API_VERSION;
 }
 
+/* upstream's version, the upstream commit merged and this core's commit */
+#ifndef LR_UPSTREAM_COMMIT
+#    define LR_UPSTREAM_COMMIT ""
+#endif
+#ifdef LR_CORE_COMMIT
+#    define LR_VERSION EMU_VERSION " " LR_UPSTREAM_COMMIT " (libretro core " LR_CORE_COMMIT ")"
+#else
+#    define LR_VERSION EMU_VERSION " " LR_UPSTREAM_COMMIT
+#endif
+
 RETRO_API void
 retro_get_system_info(struct retro_system_info *info)
 {
     memset(info, 0, sizeof(*info));
     info->library_name     = "86Box";
-    info->library_version  = EMU_VERSION_FULL;
+    info->library_version  = LR_VERSION;
     info->valid_extensions = "cfg|m3u|iso|cue|chd|mds|ccd|img|ima|flp|vfd|dsk|86f|imd|td0|fdi|mfm|xdf|vhd|hdi|hdx|hdd";
     info->need_fullpath    = true;
     info->block_extract    = true;

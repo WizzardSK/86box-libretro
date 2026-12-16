@@ -4,6 +4,8 @@
 
 This is a fork of [86Box/86Box](https://github.com/86Box/86Box). The branch `libretro` keeps 86Box as it is and adds the core on top: the frontend is in `src/libretro`, built with `-D LIBRETRO=ON`. 86Box's own README is [README-86Box.md](README-86Box.md).
 
+**Upstream:** 86Box 7.0, `master` at ed0ff7fb6, merged on 16 December 2026 (`upstream.version`). RetroArch shows the core's version as `7.0 ed0ff7f (libretro core <commit>)`.
+
 ## Installing
 
 - The core for your platform from the [releases](https://github.com/WizzardSK/86box-libretro/releases) (Linux x86_64 and aarch64, Windows x86_64, macOS arm64), unzipped into RetroArch's cores folder, and [`86box_libretro.info`](86box_libretro.info) into its info folder.
@@ -43,7 +45,6 @@ A change of the machine or its parts takes effect at Restart Content.
 - Libraries: on Linux glib, freetype, libpng, libsndfile and zlib come from the system; on Windows and macOS they are built into the core. libslirp (`src/libretro/deps/slirp`) and zstd are built into the core everywhere.
 - Not yet: savestates, Android.
 - Buildbot: `.gitlab-ci.yml` builds Linux x64 and aarch64 on the libretro buildbot; its images still need `libsndfile1-dev`. `.github/workflows/buildbot-preflight.yml` runs the same build on GitHub.
-- Upstream: 86Box's `master`, merged last on 16 December 2026 (ed0ff7fb6).
 
 ## License
 
