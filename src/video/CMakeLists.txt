@@ -20,6 +20,20 @@ add_library(vid OBJECT
     agpgart.c
     video.c
     vid_table.c
+    vid_video_input.c
+    vid_video_input_native.c
+    vid_bt848.c
+    vid_bt829.c
+    vid_capture.c
+    vid_philips_tuner.c
+    vid_tv_station.c
+    vid_tv_i2c.c
+    vid_vpx3225d.c
+    vid_vpx3225d_i2c.c
+    vid_msp3405d.c
+    vid_msp3405d_i2c.c
+    vid_tda9850.c
+    vid_ati_impactv2.c
 
     # PowerVR PCX1/PCX2 add-on
     vid_powervr_pcx.c
@@ -91,10 +105,11 @@ add_library(vid OBJECT
     vid_hercules_incolor.c
 
     # Other early CGA-era cards
+    vid_vaxmate.c
+    vid_mindset.c
     vid_3270pc.c
     vid_genius.c
     vid_sigma.c
-    vid_vaxmate.c
 
     # PGC / IM1024 / WY700 high-resolution
     vid_pgc.c
@@ -103,6 +118,7 @@ add_library(vid OBJECT
     vid_upd7220.c
     vid_pc98_core.c
     vid_pc98.c
+    vid_pc98_wab.c
     vid_wy700.c
 
     # EGA
@@ -149,6 +165,9 @@ add_library(vid OBJECT
     vid_ati_rage128_mpeg.c
     vid_ati_rage128_i2c.c
     vid_ati_rage128_bm.c
+    vid_ati_rage128_cap.c
+    vid_ati_rage128_aiw.c
+    vid_ati_rage128_mpp.c
     vid_ati_rage128_raster.c
     vid_ati_rage128_mem.c
     vid_ati_rage128_jit.c
@@ -191,6 +210,7 @@ add_library(vid OBJECT
     # S3 Graphics
     vid_s3.c 
     vid_s3_virge.c
+    vid_s3_scenic_mx2.c
     vid_s3_savage.c
     vid_s3_savage_engine.c
     vid_s3_savage_3d.c
@@ -254,6 +274,9 @@ if(ENABLE_RAGE128_LOG)
         vid_ati_rage128_mpeg.c
         vid_ati_rage128_i2c.c
         vid_ati_rage128_bm.c
+        vid_ati_rage128_cap.c
+        vid_ati_rage128_aiw.c
+        vid_ati_rage128_mpp.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -281,6 +304,9 @@ if(NOT MSVC)
         vid_ati_rage128_mpeg.c
         vid_ati_rage128_i2c.c
         vid_ati_rage128_bm.c
+        vid_ati_rage128_cap.c
+        vid_ati_rage128_aiw.c
+        vid_ati_rage128_mpp.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -333,10 +359,8 @@ endif()
 
 # ---------------------------------------------------------------
 # Shared Vérité core and experimental PCI cards.
-option(RDV2X_FOUNDATION "Compile the shared Rendition Vérité research core" ON)
 if(RDV2X_FOUNDATION)
     include(rendition/v2x00/86box_sources.cmake)
-    option(RDV2X_REGISTER_RESEARCH_CARDS "Register Rendition Vérité PCI cards" ON)
     if(RDV2X_REGISTER_RESEARCH_CARDS)
         target_compile_definitions(vid PRIVATE RDV2X_RESEARCH_CARD)
         if(QT AND RDV2X_DEBUG_MENU)

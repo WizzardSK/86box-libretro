@@ -7,6 +7,10 @@
  * 86Box front-end.  It keeps the documented 16-byte FIFO, command/status
  * semantics, PRAM, CRTC timing fields, cursor, RDAT/WDAT, DMA, light pen and
  * the drawing engine in one deterministic state object.
+ *
+ * License: BSD-3-Clause
+ * Copyright-holders: Angelo Salese, Miodrag Milanovic, Carl, Brian Johnson
+ *                    (MAME developers)
  */
 #include <86box/vid_upd7220.h>
 
@@ -47,6 +51,8 @@
 #define WORK_GCHR      2
 #define WORK_WDAT      3
 #define WORK_RDAT      4
+
+#define LPEN_WAIT_CLOCKS 5u
 
 static void engine_schedule(upd7220_t *g);
 
@@ -91,7 +97,7 @@ fifo_status(upd7220_t *g)
     else
         g->sr &= (uint8_t) ~UPD7220_SR_FULL;
 
-    if (g->fifo_dir == FIFO_READ && g->fifo_count)
+    if (g->read_ready)
         g->sr |= UPD7220_SR_DRDY;
     else
         g->sr &= (uint8_t) ~UPD7220_SR_DRDY;
@@ -101,6 +107,7 @@ static void
 fifo_clear(upd7220_t *g)
 {
     g->fifo_head = g->fifo_tail = g->fifo_count = 0;
+    g->read_ready = g->read_clocks = 0;
     memset(g->fifo, 0, sizeof(g->fifo));
     memset(g->fifo_flag, -1, sizeof(g->fifo_flag));
     fifo_status(g);
@@ -114,6 +121,15 @@ fifo_direction(upd7220_t *g, unsigned dir)
         g->fifo_dir = (uint8_t) dir;
         fifo_status(g);
     }
+}
+
+static void
+schedule_read_latch(upd7220_t *g)
+{
+    /* The host reads a separate data register. Each byte takes four clocks
+     * to move out of the RAM FIFO into that register (NEC manual 5-1). */
+    if (g->fifo_dir == FIFO_READ && g->fifo_count && !g->read_ready && !g->read_clocks)
+        g->read_clocks = 4;
 }
 
 static bool
@@ -130,6 +146,7 @@ fifo_push(upd7220_t *g, uint8_t value, int flag)
     g->fifo_tail               = (uint8_t) ((g->fifo_tail + 1) & 15);
     g->fifo_count++;
     fifo_status(g);
+    schedule_read_latch(g);
     return true;
 }
 
@@ -243,10 +260,14 @@ decode_timing(upd7220_t *g)
     g->hfp  = (uint16_t) (g->pr[3] >> 2) + 1;
     g->hbp  = (uint16_t) (g->pr[4] & 0x3f) + 1;
     g->vfp  = (uint16_t) (g->pr[5] & 0x3f);
+    g->vh   = (uint8_t) (g->pr[5] >> 7);
     g->al   = (uint16_t) (((g->pr[7] & 0x03) << 8) | g->pr[6]);
     g->al += (uint16_t) ((g->pr[5] >> 6) & 1);
     g->vbp   = (uint16_t) (g->pr[7] >> 2);
     g->pitch = (uint16_t) ((((uint16_t) g->pr[4] & 0x40) << 2) | (g->aw & 0xff));
+
+    /* SYNC/RESET P5 bit 7 selects the uPD7220A draw-wait input. */
+    g->draw_wait_enabled = (uint8_t) (g->pr[4] >> 7);
     if (g->timing_changed)
         g->timing_changed(g->opaque);
 }
@@ -313,10 +334,11 @@ read_vram_type(upd7220_t *g, unsigned type)
 }
 
 static uint16_t
-effective_pitch(const upd7220_t *g)
+effective_pitch(const upd7220_t *g, bool drawing)
 {
     bool mixed = ((g->mode & 0x22) == 0x00);
-    return mixed ? (uint16_t) (g->pitch >> (g->figs.gd ? 1 : 0)) : g->pitch;
+    bool graph = drawing && ((g->mode & 0x22) == 0x02);
+    return (mixed || graph) ? (uint16_t) (g->pitch >> g->figs.gd) : g->pitch;
 }
 
 static int32_t
@@ -326,14 +348,13 @@ sext14(uint16_t v)
     return (v & 0x2000) ? (int32_t) (v | 0xffffc000u) : (int32_t) v;
 }
 
-/* RDAT/WDAT/DMA step EAD by a word address.  They do not rotate the pixel
- * mask; mask rotation belongs to the FIGD/GCHRD pixel engine. */
+/* Address step for a full-word transfer. */
 static void
 next_word(upd7220_t *g, unsigned direction)
 {
     static const int8_t xdir[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
     static const int8_t ydir[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
-    int32_t             a       = (int32_t) g->ead + xdir[direction & 7] + ydir[direction & 7] * (int32_t) effective_pitch(g);
+    int32_t             a       = (int32_t) g->ead + xdir[direction & 7] + ydir[direction & 7] * (int32_t) effective_pitch(g, false);
     g->ead                      = (uint32_t) a & 0x3ffffu;
 }
 
@@ -350,7 +371,8 @@ pattern_at(const upd7220_t *g, unsigned cycle)
 static void
 next_pixel(upd7220_t *g, unsigned direction)
 {
-    uint16_t p = effective_pitch(g);
+    /* GD also selects the graphics drawing pitch in bitmap display mode. */
+    uint16_t p = effective_pitch(g, true);
     switch (direction & 7) {
         case 0:
             g->ead += p;
@@ -627,15 +649,23 @@ figure_step(upd7220_t *g)
         return;
     }
     if (g->work_kind == WORK_GCHR) {
+        /* The pattern starts at RA15 and the drawing goes back and forth:
+         * odd rows run the opposite way with the pattern read in reverse, so
+         * every row starts in the same column. The step between rows is
+         * DIR+2, or DIR+1 for slanted characters (FIGS SL). This matches
+         * MAME's draw_char. NP2kai and DOSBox-X also draw RA15 first with
+         * aligned rows, though they restart each row instead of reversing. */
         unsigned zoom  = (unsigned) g->gchr + 1;
         unsigned width = g->figs.d ? g->figs.d : 8;
-        uint8_t  row   = g->ra[8 + ((g->work_row / zoom) & 7)];
+        unsigned odd   = g->work_row & 1;
+        unsigned bit   = i / zoom;
+        uint8_t  row   = g->ra[15 - ((g->work_row / zoom) & 7)];
         g->pattern     = (uint16_t) (row | ((uint16_t) row << 8));
-        draw_dot(g, i / zoom);
+        draw_dot(g, odd ? width - 1 - bit : bit);
         if (++g->work_index < width * zoom) {
-            next_pixel(g, g->work_dir);
+            next_pixel(g, odd ? ((g->work_dir + 4) & 7) : g->work_dir);
         } else {
-            next_pixel(g, (g->work_dir + 2) & 7);
+            next_pixel(g, (g->work_dir + ((g->figs.type & 0x10) ? 1 : 2)) & 7);
             g->work_index = 0;
             if (++g->work_row >= ((uint32_t) g->figs.dc + 1) * zoom)
                 finish_work(g);
@@ -663,7 +693,9 @@ figure_step(upd7220_t *g)
                 g->figs.dir = (uint8_t) ((base & 1)
                                              ? ((d < 0) ? ((base + 1) & 7) : base)
                                              : ((d < 0) ? base : ((base + 1) & 7)));
-                g->work_error += sext14(d < 0 ? g->figs.d1 : g->figs.d2);
+                /* The FIGS default is -1. A supplied D1 is unsigned for vectors. */
+                int32_t d1 = g->figs.d1 == 0xffff ? -1 : (int32_t) g->figs.d1;
+                g->work_error += d < 0 ? d1 : sext14(g->figs.d2);
                 next_pixel(g, g->figs.dir);
                 break;
             }
@@ -684,7 +716,7 @@ figure_step(upd7220_t *g)
             {
                 unsigned side = g->work_side;
                 uint16_t dist = (side & 1) ? g->figs.d2 : g->figs.d;
-                draw_dot(g, i);
+                draw_dot(g, g->work_pattern_index++);
                 if (!(side == 3 && i + 1 == dist))
                     next_pixel(g, g->figs.dir);
                 if (++g->work_index == dist) {
@@ -715,6 +747,7 @@ static void
 start_figure(upd7220_t *g, unsigned kind)
 {
     g->work_index = g->work_row = g->work_side = 0;
+    g->work_pattern_index                      = 0;
     g->work_dir                                = g->figs.dir & 7;
     g->work_error                              = g->figs.type == 4 ? -(int32_t) g->figs.d : sext14(g->figs.d);
     g->work_arc_d                              = (int32_t) g->figs.d + 1;
@@ -776,13 +809,15 @@ begin_command(upd7220_t *g, uint8_t cr)
         g->bitmap_mod = cr & 3;
 
     if (cr == CMD_RESET || cr == CMD_RESET2 || cr == CMD_RESET3) {
-        g->de  = 0;
+        /* RESET3 enables the display on the uPD7220A (manual appendix E). */
+        g->de  = (cr == CMD_RESET3);
         g->ead = 0;
         /* NEC RESET clears the execution mask; it does not clear PRAM. */
         g->mask = 0x0000;
         g->sr &= (uint8_t) ~(UPD7220_SR_DRAW | UPD7220_SR_DMA);
         g->dma_bytes_left = 0;
         g->dma_phase      = 0;
+        g->lpen_age       = 2;
         set_drq(g, 0);
         reset_figs(g);
         return;
@@ -866,9 +901,15 @@ begin_command(upd7220_t *g, uint8_t cr)
         return;
     }
     if ((cr & 0xe4) == CMD_DMAR || (cr & 0xe4) == CMD_DMAW) {
+        bool word_read    = (cr & 0xfcu) == CMD_DMAR;
         g->dma_type       = (uint8_t) ((cr >> 3) & 3);
         g->dma_mod        = (uint8_t) (cr & 3);
-        g->dma_bytes_left = ((uint32_t) g->figs.dc + 1) * (((g->dma_type & 3) == 0) ? 2u : 1u);
+        /* NEC manual 4.21: D determines bytes per row, DC counts rows
+         * minus one. For word reads D is two short and D2 is D / 2. */
+        g->dma_row_bytes  = g->figs.d + (word_read ? 2 : 1);
+        g->dma_row_left   = g->dma_row_bytes;
+        g->dma_row_ead    = g->ead;
+        g->dma_bytes_left = ((uint32_t) g->figs.dc + 1) * g->dma_row_bytes;
         g->dma_phase      = 0;
         g->sr |= UPD7220_SR_DMA;
         dma_request_update(g);
@@ -901,6 +942,12 @@ accept_param(upd7220_t *g, uint8_t data)
         g->param_ptr++;
 
     if (cr == CMD_RESET || cr == CMD_RESET2 || cr == CMD_RESET3 || (cr & 0xfe) == CMD_SYNC) {
+        if ((cr & 0xfe) == CMD_SYNC && g->param_ptr == 1 && g->mode != data) {
+            /* A SYNC with just P1 changes mode and leaves the raster timings. */
+            g->mode = data;
+            if (g->timing_changed)
+                g->timing_changed(g->opaque);
+        }
         if (g->param_ptr == 8) {
             decode_timing(g);
             param_complete(g);
@@ -974,7 +1021,7 @@ accept_param(upd7220_t *g, uint8_t data)
             g->figs.dc = (uint16_t) ((g->figs.dc & 0x3f00) | g->pr[1]);
         } else if (g->param_ptr == 3) {
             g->figs.dc = (uint16_t) (g->pr[1] | ((uint16_t) (g->pr[2] & 0x3f) << 8));
-            g->figs.gd = (uint8_t) (!!(g->pr[2] & 0x40) && ((g->mode & 0x22) == 0x00));
+            g->figs.gd = (uint8_t) !!(g->pr[2] & 0x40);
         } else if (g->param_ptr == 5) {
             g->figs.d = (uint16_t) (g->pr[3] | ((uint16_t) (g->pr[4] & 0x3f) << 8));
         } else if (g->param_ptr == 7) {
@@ -1061,6 +1108,7 @@ upd7220_reset(upd7220_t *g)
     g->sr                 = UPD7220_SR_EMPTY;
     g->mask               = 0xffff;
     g->lr                 = 1;
+    g->lpen_age           = 2;
     reset_figs(g);
     fifo_clear(g);
 }
@@ -1073,7 +1121,9 @@ engine_schedule(upd7220_t *g)
     if (g->busy_clocks)
         return;
     if (g->work_kind != WORK_NONE) {
-        if (g->host_bus_requested)
+        /* Let an already granted cycle finish before LPEN/DW takes the bus. */
+        if (g->host_bus_requested || (g->work_kind != WORK_RDAT && g->draw_wait_enabled &&
+                                      g->lpen_high_clocks >= LPEN_WAIT_CLOCKS))
             return;
         g->busy_clocks = memory_wait(g);
         g->bus_waiting = (uint8_t) !!g->busy_clocks;
@@ -1144,16 +1194,40 @@ upd7220_read(upd7220_t *g, unsigned offset)
 {
     if (!(offset & 1)) {
         fifo_status(g);
+        /* SYNC/RESET P6's VH bit selects the source of status bit 6. */
+        if (g->vh)
+            return (uint8_t) ((g->sr & ~UPD7220_SR_HBLANK) | (g->vblank ? UPD7220_SR_HBLANK : 0));
         return g->sr;
     }
     /* Reading before DRDY must not turn around and erase queued commands. */
-    if (g->fifo_dir != FIFO_READ)
+    if (!g->read_ready)
         return 0xff;
-    uint8_t value;
-    int     flag;
-    fifo_pop(g, &value, &flag);
-    engine_schedule(g);
+    uint8_t value = g->read_data;
+    g->read_ready = 0;
+    fifo_status(g);
+    schedule_read_latch(g);
     return value;
+}
+
+static void
+complete_dma_byte(upd7220_t *g)
+{
+    g->dma_row_left--;
+    if (--g->dma_bytes_left == 0) {
+        g->sr &= (uint8_t) ~UPD7220_SR_DMA;
+        set_drq(g, 0);
+        engine_schedule(g);
+    } else if (!g->dma_row_left) {
+        /* Each row starts one perpendicular step from the previous origin.
+         * The NEC DMA orientation table uses DIR-2 for this step. */
+        g->ead = g->dma_row_ead;
+        next_word(g, (g->figs.dir + 6u) & 7u);
+        g->dma_row_ead  = g->ead;
+        g->dma_row_left = g->dma_row_bytes;
+        g->dma_phase    = 0;
+    } else if (!g->dma_phase) {
+        next_word(g, g->figs.dir);
+    }
 }
 
 void
@@ -1170,21 +1244,12 @@ upd7220_dack_write(upd7220_t *g, uint8_t data)
             g->dma_data |= (uint16_t) data << 8;
             write_vram_op(g, 0, g->dma_mod, g->dma_data, g->mask);
             g->dma_phase = 0;
-            if (g->dma_bytes_left > 1)
-                next_word(g, g->figs.dir);
         }
     } else {
         uint16_t w = ((g->dma_type & 3) == 3) ? (uint16_t) data << 8 : data;
         write_vram_op(g, g->dma_type, g->dma_mod, w, g->mask);
-        if (g->dma_bytes_left > 1)
-            next_word(g, g->figs.dir);
     }
-
-    if (--g->dma_bytes_left == 0) {
-        g->sr &= (uint8_t) ~UPD7220_SR_DMA;
-        set_drq(g, 0);
-        engine_schedule(g);
-    }
+    complete_dma_byte(g);
 }
 
 uint8_t
@@ -1198,19 +1263,10 @@ upd7220_dack_read(upd7220_t *g)
     if ((g->dma_type & 3) == 0) {
         out = g->dma_phase ? (uint8_t) (v >> 8) : (uint8_t) v;
         g->dma_phase ^= 1;
-        if (!g->dma_phase && g->dma_bytes_left > 1)
-            next_word(g, g->figs.dir);
     } else {
         out = ((g->dma_type & 3) == 3) ? (uint8_t) (v >> 8) : (uint8_t) v;
-        if (g->dma_bytes_left > 1)
-            next_word(g, g->figs.dir);
     }
-
-    if (--g->dma_bytes_left == 0) {
-        g->sr &= (uint8_t) ~UPD7220_SR_DMA;
-        set_drq(g, 0);
-        engine_schedule(g);
-    }
+    complete_dma_byte(g);
     return out;
 }
 
@@ -1218,16 +1274,31 @@ void
 upd7220_lpen(upd7220_t *g, int level, uint32_t current_word_addr)
 {
     uint8_t now = (uint8_t) !!level;
-    if (now && !g->lpen_level) {
-        g->lad = current_word_addr & 0x3ffffu;
-        g->sr |= UPD7220_SR_LPEN;
+    if (now && !g->lpen_level && !g->draw_wait_enabled) {
+        uint32_t addr = current_word_addr & 0x3ffffu;
+        if (g->lpen_age == 1 && g->lpen_addr == addr &&
+            g->lpen_hclock == g->bus_hclock && g->lpen_line == g->bus_line) {
+            g->lad = addr;
+            g->sr |= UPD7220_SR_LPEN;
+        }
+        g->lpen_addr   = addr;
+        g->lpen_hclock = g->bus_hclock;
+        g->lpen_line   = g->bus_line;
+        g->lpen_age    = 0;
     }
     g->lpen_level = now;
+    if (!now) {
+        g->lpen_high_clocks = 0;
+        engine_schedule(g);
+    }
 }
 
 void
-upd7220_set_retrace(upd7220_t *g, int hblank, int vsync)
+upd7220_set_retrace(upd7220_t *g, int hblank, int vsync, int vblank)
 {
+    g->vblank = !!vblank;
+    if (vsync && !(g->sr & UPD7220_SR_VSYNC) && g->lpen_age < 2)
+        g->lpen_age++;
     if (hblank)
         g->sr |= UPD7220_SR_HBLANK;
     else
@@ -1243,39 +1314,43 @@ upd7220_advance(upd7220_t *g, uint32_t clocks)
 {
     engine_schedule(g);
     while (clocks) {
-        uint32_t step      = clocks;
-        uint32_t bus_event = dma_bus_event(g);
-        if (g->busy_clocks && g->busy_clocks < step)
-            step = g->busy_clocks;
-        if (bus_event && bus_event < step)
-            step = bus_event;
+        uint32_t step = upd7220_next_event(g);
+        if (!step || step > clocks)
+            step = clocks;
         clocks -= step;
         bus_advance(g, step);
-        dma_request_update(g);
-        if (!g->busy_clocks)
-            continue;
-        g->busy_clocks -= step;
-        if (g->busy_clocks)
-            continue;
-        if (g->row_waiting) {
-            g->row_waiting = 0;
-            g->sr |= UPD7220_SR_DRAW;
-        } else if (g->bus_waiting) {
-            g->bus_waiting = 0;
-        } else if (g->pending_valid) {
-            uint8_t byte     = g->pending_byte;
-            bool    command  = !!g->pending_command;
-            g->pending_valid = 0;
-            if (command)
-                begin_command(g, byte);
-            else if (g->command_active)
-                accept_param(g, byte);
-        } else if (g->work_kind == WORK_RDAT) {
-            rdat_fill(g);
-            g->work_kind = WORK_NONE;
-        } else if (g->work_kind != WORK_NONE) {
-            figure_step(g);
+        if (g->lpen_level && g->lpen_high_clocks < LPEN_WAIT_CLOCKS) {
+            uint32_t remaining = LPEN_WAIT_CLOCKS - g->lpen_high_clocks;
+            g->lpen_high_clocks += (uint8_t) (step < remaining ? step : remaining);
         }
+        if (g->read_clocks && !(g->read_clocks -= step)) {
+            int flag;
+            g->read_ready = (uint8_t) fifo_pop(g, &g->read_data, &flag);
+            fifo_status(g);
+        }
+        if (g->busy_clocks && !(g->busy_clocks -= step)) {
+            if (g->row_waiting) {
+                g->row_waiting = 0;
+                g->sr |= UPD7220_SR_DRAW;
+            } else if (g->bus_waiting) {
+                g->bus_waiting = 0;
+            } else if (g->pending_valid) {
+                uint8_t byte     = g->pending_byte;
+                bool    command  = !!g->pending_command;
+                g->pending_valid = 0;
+                if (command)
+                    begin_command(g, byte);
+                else if (g->command_active)
+                    accept_param(g, byte);
+            } else if (g->work_kind == WORK_RDAT) {
+                rdat_fill(g);
+                g->work_kind = WORK_NONE;
+            } else if (g->work_kind != WORK_NONE) {
+                figure_step(g);
+            }
+        }
+        /* A DREQ callback may schedule more work at this clock edge. */
+        dma_request_update(g);
         engine_schedule(g);
     }
 }
@@ -1283,10 +1358,12 @@ upd7220_advance(upd7220_t *g, uint32_t clocks)
 uint32_t
 upd7220_next_event(const upd7220_t *g)
 {
-    uint32_t bus_event = dma_bus_event(g);
-    return !bus_event ? g->busy_clocks : !g->busy_clocks ? bus_event
-        : bus_event < g->busy_clocks                     ? bus_event
-                                                         : g->busy_clocks;
+    uint32_t next = dma_bus_event(g);
+    if (g->busy_clocks && (!next || g->busy_clocks < next))
+        next = g->busy_clocks;
+    if (g->read_clocks && (!next || g->read_clocks < next))
+        next = g->read_clocks;
+    return next;
 }
 
 void

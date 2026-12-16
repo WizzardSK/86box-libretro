@@ -79,6 +79,7 @@ typedef struct rdv_software_graphics {
     bool tri_span, parallel, resetting;
     bool all_scissored;
     bool scalar_modes_valid;
+    bool scalar_modes_multipass;
     uint64_t scalar_modes_generation;
     bool native_point_copy;
     bool q_pipelined;
@@ -91,7 +92,16 @@ typedef struct rdv_software_graphics {
     rdv_seed_origin active_seed_origin;
     /* Expanded indexed texture palette for the active pixel snapshot. */
     uint32_t span_palette[16];
+    uint64_t span_palette64[16];
     bool span_palette_valid;
+    /* L1 cache & triangle-scoped arena pin for state-specialized pixel span JIT. */
+    uint64_t last_pjit_key;
+    uint64_t last_pjit_gen;
+    void    *last_pjit_fn;
+    uint64_t pjit_pin_gen;
+    uint32_t pjit_pin_idx;
+    uint32_t pjit_pin_stripe;
+    bool     pjit_pinned;
 } rdv_software_graphics;
 
 void rdv_software_graphics_init(rdv_software_graphics *, rdv_risc *, bool sgram);
@@ -128,6 +138,9 @@ bool rdv_software_graphics_read_state(const rdv_software_graphics *, uint8_t sta
  * RDV_STALL_INPUT / error cleanly if accurate 5-stage fallback is needed. */
 rdv_result rdv_software_graphics_fast_step(rdv_software_graphics *e, uint8_t opcode, uint8_t s2,
                                            uint32_t a, uint32_t b, uint32_t a_odd, uint32_t b_odd);
+/* Bitmask of triangle_shadow registers (a0..a15) superseded by a STEP opcode. */
+uint64_t rdv_software_step_triangle_clear_mask(const rdv_software_graphics *e, uint8_t opcode,
+                                               uint8_t s2);
 typedef void (*rdv_fast_fill_refill_fn)(void *user);
 rdv_result rdv_software_graphics_fast_fill(rdv_software_graphics *e, const rdv_graphics_packet *p,
                                            uint32_t *fifo_data, uint32_t *fifo_head,

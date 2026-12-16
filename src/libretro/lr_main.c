@@ -138,18 +138,18 @@ endblit(void)
 }
 
 static void
-lr_blit(int x, int y, int w, int h, int monitor_index)
+lr_blit(int x, int y, int w, int h, monitor_t *monitor)
 {
-    if ((monitor_index == 0) && (buffer32 != NULL) && (x >= 0) && (y >= 0) && (w > 0) && (h > 0) &&
+    if ((monitor == video_primary_monitor) && (monitor->target_buffer != NULL) && (x >= 0) && (y >= 0) && (w > 0) && (h > 0) &&
         (w <= MAX_WIDTH) && (h <= MAX_HEIGHT)) {
         pthread_mutex_lock(&frame_lock);
         for (int row = 0; row < h; row++)
-            memcpy(&frame[row * MAX_WIDTH], &(buffer32->line[y + row][x]), w * sizeof(uint32_t));
+            memcpy(&frame[row * MAX_WIDTH], &(monitor->target_buffer->line[y + row][x]), w * sizeof(uint32_t));
         frame_w = w;
         frame_h = h;
         pthread_mutex_unlock(&frame_lock);
     }
-    video_blit_complete_monitor(monitor_index);
+    video_blit_complete_monitor(monitor);
 }
 
 /* A fatal error (pc_fatal): the machine stops; retro_run keeps showing its last frame */
@@ -160,15 +160,15 @@ do_stop(void)
 }
 
 void
-plat_resize(UNUSED(int w), UNUSED(int h), UNUSED(int monitor_index))
+plat_resize(UNUSED(int w), UNUSED(int h), UNUSED(monitor_t *monitor))
 {
     /* The frame is handed over at the size of each blit */
 }
 
 void
-plat_resize_request(UNUSED(int w), UNUSED(int h), int monitor_index)
+plat_resize_request(UNUSED(int w), UNUSED(int h), UNUSED(monitor_t *monitor))
 {
-    atomic_store((&doresize_monitors[monitor_index]), 1);
+    /* The frame is handed over at the size of each blit */
 }
 
 void
@@ -201,12 +201,12 @@ ui_emu_status(UNUSED(int speed_percent))
 }
 
 void
-ui_init_monitor(UNUSED(int monitor_index))
+ui_init_monitor(UNUSED(monitor_t *monitor))
 {
 }
 
 void
-ui_deinit_monitor(UNUSED(int monitor_index))
+ui_deinit_monitor(UNUSED(monitor_t *monitor))
 {
 }
 
@@ -729,9 +729,9 @@ retro_run(void)
             ms_owed -= 1.0;
             pc_run();
             runctl_thread_safe_point();
-            if (++ms_since_onesec >= 1000) {
+            if (++ms_since_onesec >= RUNCTL_SPEED_TICK_MS) {
                 ms_since_onesec = 0;
-                pc_onesec();
+                pc_speed_tick();
             }
         }
     }

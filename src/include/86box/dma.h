@@ -90,6 +90,8 @@ extern void dma_core_init(void);
 extern void dma_init(void);
 extern void dma_init_pc98(void);
 extern void dma_set_pc98_autoinc(uint8_t channel, uint8_t mode);
+extern void dma_set_page_address(int channel, uint32_t page_addr);
+extern void dma_set_pc98_ext_ctrl(uint8_t channel, uint8_t enable);
 extern void dma_init_ibm5140(void);
 extern void dma16_init(void);
 extern void ps2_dma_init(void);
@@ -110,10 +112,21 @@ extern void dma_set_service_handler(int channel, void (*handler)(void *), void *
 extern void dma_set_channel_controller(int channel, const dma_ctrl_t *ops, void *priv);
 extern void dma_set_controller(const dma_ctrl_t *ops, void *priv);
 
+/* An ISA card that translates the addresses of 8237 transfers itself, such as
+   the IBM XMA with its per-channel DMA bank capture: it is called for every
+   byte, and returns 1 when it carried out the access (reading into *val), or
+   0 to leave it to the bus. */
+typedef int (*dma_mem_hook_t)(int channel, uint32_t addr, uint8_t *val, int write, void *priv);
+
+extern void dma_set_mem_hook(dma_mem_hook_t hook, void *priv);
+
 extern int dma_channel_read_only(int channel);
 extern int dma_channel_advance(int channel);
 extern int dma_channel_read(int channel);
 extern int dma_channel_write(int channel, uint16_t val);
+/* CT2720 high-DMA mode: PC-98 byte channels with word addresses/counts. */
+extern int dma_channel_read_pc98_word(int channel);
+extern int dma_channel_write_pc98_word(int channel, uint16_t val);
 /* A 32-bit DMA slave on an EISA channel programmed for 32-bit I/O (extended
    mode 10): the data through val, the answer as dma_channel_read's. */
 extern int dma_channel_read32(int channel, uint32_t *val);

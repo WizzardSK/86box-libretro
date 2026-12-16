@@ -213,6 +213,9 @@ int reg_op_waitstates; /* Extra cycles added to pure register/branch instruction
                            8088 timing finishes far too quickly on an accelerated CPU unless
                            this is compensated too. Set by inboard386.c the same way as
                            io_waitstates. */
+int cpu_dram_line_fill; /* CPU cycles a 32-byte cache-line fill from DRAM takes beyond its
+                           leadoff, set by chipsets that implement a DRAM burst timing
+                           register; charged by the REP LODS loops per line read. */
 int cpu_cache_int_enabled;
 int cpu_cache_ext_enabled;
 int cpu_old_paging;
@@ -233,6 +236,7 @@ int cpu_cyrix_alignment;
 int cpu_cpurst_on_sr;
 int cpu_use_exec = 0;
 int cpu_override_interpreter;
+int cpu_legacy_808x;
 int CPUID;
 
 /* Board-supplied control of a stoppable CPU clock. Consulted only for the
@@ -279,6 +283,8 @@ int is_cx6x86;
 int is_gxm;
 gxm_t gxm;
 int hasfpu;
+
+int fpu_irq = 13;
 
 int timing_rr;
 int timing_mr;
@@ -528,6 +534,25 @@ cpu_get_family(const char *internal_name)
     return NULL;
 }
 
+static int
+cpu_is_486_upgrade(const cpu_family_t *cpu_family, const CPU *cpu_s)
+{
+    const char *family   = cpu_family->internal_name;
+    const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
+    const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
+    /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
+       that requested family, but not the other enhanced families. */
+    const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
+    const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
+    const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
+    const double   expected_multi   = (intel_dx4 || !strcmp(family, "am486dx4")) ? 3.0
+                                    : (!strcmp(family, "i486dx2") || !strcmp(family, "am486dx2")) ? 2.0
+                                                                                                  : 1.0;
+    const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
+
+    return (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
+}
+
 uint8_t
 cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
 {
@@ -538,46 +563,42 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     uint8_t          i;
     double           multi;
 
-    /* Native PC-98 choices stay bounded even under full override. The VX's
-       firmware patch explicitly enables selected CPU upgrades. Read the
-       prospective machine's section: Settings may not have saved it yet. */
+    /* Native PC-98 choices stay bounded even under full override. */
     const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
-    if (machine_s->init == machine_pc9801vx_init) {
+
+    /* The VX has only 8 and 10 MHz clocks. The usual bus tolerance would
+       also admit the 9.54 MHz V30. */
+    if (machine_s->init == machine_pc9801vx_init && ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0))
+        return 0;
+
+    if (machine_s->init == machine_pc9801da_init) {
         const device_t *cfg_device = machine_get_device(machine);
         const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
-        if (cpu_s->cpu_type == CPU_286) {
-            if ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0)
-                return 0;
-        } else {
-            const int   sx       = cpu_s->cpu_type == CPU_386SX && cpu_family->package == CPU_PKG_386SX && (!strcmp(cpu_family->internal_name, "i386sx") || !strcmp(cpu_family->internal_name, "am386sx"));
-            const int   dx       = cpu_s->cpu_type == CPU_386DX && cpu_family->package == CPU_PKG_386DX && (!strcmp(cpu_family->internal_name, "i386dx") || !strcmp(cpu_family->internal_name, "am386dx"));
-            const char *family   = cpu_family->internal_name;
-            const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
-            const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
-            /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
-               that requested family, but not the other enhanced families. */
-            const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
-            const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
-            const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
-            const double   expected_multi   = intel_dx4 || !strcmp(family, "am486dx4") ? 3.0 : !strcmp(family, "i486dx2") || !strcmp(family, "am486dx2") ? 2.0
-                                                                                                                                                         : 1.0;
-            const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
-            const int      cpu486           = (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
-            if (upgraded && cpu486)
-                return 1;
-            if (!(sx || dx) || cpu_s->rspeed < 16000000 || cpu_s->rspeed > (upgraded ? 40000000 : 33333333) || cpu_s->multi != 1.0)
-                return 0;
-            if (upgraded)
-                return 1;
-        }
+
+        /* Keep the DA's 486 upgrade path gated by the same option as before;
+           386SX and SX-package upgrades are excluded by the machine table. */
+        if (upgraded && cpu_is_486_upgrade(cpu_family, cpu_s))
+            return 1;
     }
 
     if (machine_s->init == machine_pc9801bx4_init) {
         /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP.
-         * Do not expose other Socket 1 CPUs merely because their package fits. */
+         * Do not expose other Socket 3 CPUs merely because their package fits. */
         const int dx2 = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
         const int dx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
-        if (!(dx2 || dx4))
+        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && cpu_s->rspeed == 62500000 && cpu_s->multi == 2.5;
+        if (!(dx2 || dx4 || pentium_p24t))
+            return 0;
+    }
+
+    if (machine_s->init == machine_pc9821xe10_init) {
+        /* The measured PC-9821Xe10's CPU is an Am486DX4 (reset signature
+         * 0432h, no CPUID), which the firmware's 063Dh strap turns into a
+         * DX4 at 100 MHz. */
+        const int idx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int am486dx4 = !strcmp(cpu_family->internal_name, "am486dx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && cpu_s->rspeed == 83333333 && cpu_s->multi == 2.5;
+        if (!(idx4 || am486dx4 || pentium_p24t))
             return 0;
     }
 
@@ -733,6 +754,13 @@ cpu_set(void)
 {
     if (cpu_f == NULL)
         return;
+
+    fpu_irq = machine_has_bus(machine, MACHINE_BUS_CBUS) ? 8 : 13;
+
+    if (machines[machine].init != machine_ibmxt_inboard386_init) {
+        io_waitstates     = 0;
+        reg_op_waitstates = 0;
+    }
 
     cpu_inited = 1;
     cpu_lapic_reset_all();
@@ -2572,8 +2600,10 @@ cpu_set(void)
                 cpu_exec = exec386_2386;
     } else if (cpu_s->cpu_type >= CPU_286)
         cpu_exec = exec386_2386;
-    else if (is_nec)
+    else if (is_nec && cpu_legacy_808x)
         cpu_exec = execvx0;
+    else if (!is186 || is_nec)
+        cpu_exec = cpu_legacy_808x ? execx86 : execxtce;
     else
         cpu_exec = execx86;
     mmx_init();
@@ -5461,7 +5491,7 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
     if (addr == 0xf0) {
         /* Writes to F0 clear FPU error and deassert the interrupt. */
         if (is286) {
-            picintc(1 << 13);
+            picintc(1 << fpu_irq);
             /* The board's IGNNE# latch: set only while FERR# is up, which
                clears it as it goes down (x87_ferr_clear) */
             if (fpu_ferr)
@@ -5728,6 +5758,14 @@ cpu_update_waitstates(void)
         if (cpu_s->rspeed <= 8000000)
             cpu_rom_prefetch_cycles = cpu_mem_prefetch_cycles;
     }
+}
+
+/* Sets the cost of the DRAM burst part of a cache line fill (the three transfers
+   after the leadoff), given the chipset's clocks per transfer, 0 for none. */
+void
+cpu_set_dram_burst(int clocks)
+{
+    cpu_dram_line_fill = (int) ((3.0 * clocks * cpu_dmulti) + 0.5);
 }
 
 void

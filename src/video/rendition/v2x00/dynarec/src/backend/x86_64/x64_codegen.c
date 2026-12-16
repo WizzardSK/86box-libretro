@@ -195,13 +195,19 @@ static bool block_can_pin_loop(const vrd_ir_block *ir, bool *has_vram) {
             if (ir->timed_loads)
                 return false;
             break;
+        case VRD_IR_FIFO_POP:
+            if (ir->timed_loads)
+                return false;
+            break;
+        case VRD_IR_FIFO_CHECK:
+            if (ir->timed_loads || !n->imm || (n->imm >> 16u) != 0u)
+                return false;
+            break;
         case VRD_IR_STORE_YUV:
         case VRD_IR_PREFETCH_TIMED:
         case VRD_IR_SORT:
         case VRD_IR_WRITE_SPEC:
-        case VRD_IR_FIFO_POP:
         case VRD_IR_FIFO_PUSH:
-        case VRD_IR_FIFO_CHECK:
         case VRD_IR_SPR:
         case VRD_IR_GFX_CMD:
         case VRD_IR_GRAPHICS_EXIT:
@@ -609,11 +615,13 @@ typedef struct x64_slow_fifo {
 } x64_slow_fifo;
 
 static void emit_slow_fifo(x64_buf *b, const vrd_jit *jit, const vrd_ir_block *ir,
-                           const x64_slow_fifo *fifo) {
+                           const x64_slow_fifo *fifo, bool zero_spill_loop, int budget_reg) {
     const vrd_ir_node *n = fifo->node;
     x64_patch_rel32(b, fifo->branch, b->pos);
     x64_ra cold = fifo->registers;
     x64_ra_prepare_call(&cold, b, true);
+    if (zero_spill_loop)
+        emit_memory_loop_checkpoint(b, ir, budget_reg, false);
     x64_mov_rr64(b, X64_ARG0, X64_RBP);
     x64_mov_ri32(b, X64_ARG1, n->imm);
     if (n->op == VRD_IR_FIFO_POP) {
@@ -629,6 +637,8 @@ static void emit_slow_fifo(x64_buf *b, const vrd_jit *jit, const vrd_ir_block *i
     x64_store32_imm(b, X64_RBP, off_cpu(offsetof(vrd_cpu, pc)), n->imm2);
     x64_jmp_abs_ptr(b, jit->epilogue_code);
     x64_patch_rel32(b, je_ok, b->pos);
+    if (zero_spill_loop)
+        x64_load32(b, budget_reg, X64_RBP, off_cpu(offsetof(vrd_cpu, cycles_left)));
     x64_ra_restore_call(&fifo->registers, b);
     x64_patch_rel32(b, x64_jmp_rel32(b, 0), fifo->resume);
 }
@@ -682,12 +692,13 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
     size_t jle_budget = x64_jcc_rel32(&b, X64_CC_LE, 0);
 
     size_t jz_timing_budget = 0u;
-    size_t slow_timed_jumps[8];
+    size_t slow_timed_jumps[4u + 3u * VRD_INLINE_ICACHE_LINES];
     unsigned slow_timed_jump_count = 0u;
     size_t after_timed_entry_pos = 0u;
     if (ir->timed_loads) {
-        if (ir->timed_i_line_off != UINT32_MAX) {
-            /* Fast inline I-cache hit path: zero C helper call on warm single-line blocks! */
+        if (ir->timed_i_line_count) {
+            /* Account for the block only after every fetch line is ready.
+             * A miss or pending fill leaves all reservations to the scheduler. */
             x64_test_mem32_imm(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, flag)), 8u);
             slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_NE, 0);
             x64_cmp_mem32_imm(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, prefetched_pc)), -1);
@@ -699,16 +710,19 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             x64_load64(&b, X64_RAX, X64_RBP, off_cpu(offsetof(vrd_cpu, icache_lines)));
             x64_test_rr64(&b, X64_RAX, X64_RAX);
             slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_E, 0);
-            const int32_t loff = (int32_t)ir->timed_i_line_off;
-            x64_cmp_mem8_imm0(&b, X64_RAX, loff + (int32_t)ir->line_off_valid);
-            slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_E, 0);
-            x64_cmp_mem32_imm(&b, X64_RAX, loff + (int32_t)ir->line_off_tag,
-                              (int32_t)ir->timed_i_line_tag);
-            slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_NE, 0);
             x64_load64(&b, X64_RDX, X64_RBP, off_cpu(offsetof(vrd_cpu, cycles)));
-            x64_cmp_rm64(&b, X64_RDX, X64_RAX, loff + (int32_t)ir->line_off_ready);
-            slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_B, 0);
-            x64_add_mem64_imm(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, extra_loop_fetch_hits)), 1);
+            for (unsigned line = 0u; line < ir->timed_i_line_count; ++line) {
+                const uint32_t tag = ir->timed_i_line_tag + line;
+                const int32_t slot = (int32_t)((tag & ir->icache_set_mask) * ir->line_stride);
+                x64_cmp_mem8_imm0(&b, X64_RAX, slot + (int32_t)ir->line_off_valid);
+                slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_E, 0);
+                x64_cmp_mem32_imm(&b, X64_RAX, slot + (int32_t)ir->line_off_tag, (int32_t)tag);
+                slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_NE, 0);
+                x64_cmp_rm64(&b, X64_RDX, X64_RAX, slot + (int32_t)ir->line_off_ready);
+                slow_timed_jumps[slow_timed_jump_count++] = x64_jcc_rel32(&b, X64_CC_B, 0);
+            }
+            x64_add_mem64_imm(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, extra_loop_fetch_hits)),
+                              ir->timed_i_line_count);
             if (blk->timed_fetch_loop)
                 x64_store32_imm(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, timed_loop_ready)), 1u);
             after_timed_entry_pos = b.pos;
@@ -801,10 +815,15 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             int h1 = x64_ra_read(&ra, &b, n->src1, n->src2);
             int h2 = x64_ra_read(&ra, &b, n->src2, n->src1);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, n->src2);
-            x64_mov_rr32(&b, X64_RAX, h2);
-            x64_not32(&b, X64_RAX);
-            x64_and_rr32(&b, X64_RAX, h1);
-            x64_mov_rr32(&b, hd, X64_RAX);
+            if (hd == h1) {
+                x64_mov_rr32(&b, X64_RAX, h2);
+                x64_not32(&b, X64_RAX);
+                x64_and_rr32(&b, hd, X64_RAX);
+            } else {
+                x64_mov_rr32(&b, hd, h2);
+                x64_not32(&b, hd);
+                x64_and_rr32(&b, hd, h1);
+            }
             break;
         }
         case VRD_IR_NOR: {
@@ -826,9 +845,14 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             int h1 = x64_ra_read(&ra, &b, n->src1, n->dst);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, VRD_REG_NONE);
             if (n->op == VRD_IR_SUBFI) {
-                x64_mov_ri32(&b, X64_RAX, n->imm);
-                x64_sub_rr32(&b, X64_RAX, h1);
-                x64_mov_rr32(&b, hd, X64_RAX);
+                if (hd == h1) {
+                    x64_neg32(&b, hd);
+                    if (n->imm)
+                        x64_add_ri32(&b, hd, n->imm);
+                } else {
+                    x64_mov_ri32(&b, hd, n->imm);
+                    x64_sub_rr32(&b, hd, h1);
+                }
             } else if (hd != h1 && (n->op == VRD_IR_ADDI || n->op == VRD_IR_SUBI)) {
                 const uint32_t disp = n->op == VRD_IR_ADDI ? n->imm : 0u - n->imm;
                 x64_lea_disp32(&b, hd, h1, (int32_t)disp);
@@ -922,41 +946,45 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             int h1 = x64_ra_read(&ra, &b, n->src1, n->src2);
             int h2 = x64_ra_read(&ra, &b, n->src2, n->src1);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, n->src2);
-            x64_mov_rr32(&b, X64_RAX, h1);
             x64_cmp_rr32(&b, h1, h2);
-            x64_cmovcc32(&b, (n->op == VRD_IR_MIN) ? X64_CC_G : X64_CC_L, X64_RAX, h2);
-            x64_mov_rr32(&b, hd, X64_RAX);
+            if (hd == h2) {
+                x64_cmovcc32(&b, (n->op == VRD_IR_MIN) ? X64_CC_L : X64_CC_G, hd, h1);
+            } else {
+                x64_mov_rr32(&b, hd, h1);
+                x64_cmovcc32(&b, (n->op == VRD_IR_MIN) ? X64_CC_G : X64_CC_L, hd, h2);
+            }
             break;
         }
         case VRD_IR_MINI: case VRD_IR_MAXI: {
             int h1 = x64_ra_read(&ra, &b, n->src1, n->dst);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, VRD_REG_NONE);
             x64_mov_ri32(&b, X64_RDX, n->imm);
-            x64_mov_rr32(&b, X64_RAX, h1);
-            x64_cmp_rr32(&b, h1, X64_RDX);
-            x64_cmovcc32(&b, (n->op == VRD_IR_MINI) ? X64_CC_G : X64_CC_L, X64_RAX, X64_RDX);
-            x64_mov_rr32(&b, hd, X64_RAX);
+            x64_mov_rr32(&b, hd, h1);
+            x64_cmp_rr32(&b, hd, X64_RDX);
+            x64_cmovcc32(&b, (n->op == VRD_IR_MINI) ? X64_CC_G : X64_CC_L, hd, X64_RDX);
             break;
         }
         case VRD_IR_AT: {
             int h1 = x64_ra_read(&ra, &b, n->src1, n->src2);
             int h2 = x64_ra_read(&ra, &b, n->src2, n->src1);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, n->src2);
-            x64_mov_rr32(&b, X64_RAX, h1);
-            x64_add_rr32(&b, X64_RAX, h2);
-            x64_and_ri32(&b, X64_RAX, 0xffff0000u);
-            x64_mov_rr32(&b, hd, X64_RAX);
+            if (hd == h2) {
+                x64_add_rr32(&b, hd, h1);
+            } else {
+                x64_mov_rr32(&b, hd, h1);
+                x64_add_rr32(&b, hd, h2);
+            }
+            x64_and_ri32(&b, hd, 0xffff0000u);
             break;
         }
         case VRD_IR_ABS: {
             int h1 = x64_ra_read(&ra, &b, n->src1, n->dst);
             int hd = x64_ra_write(&ra, &b, n->dst, n->src1, VRD_REG_NONE);
-            x64_mov_rr32(&b, X64_RAX, h1);
             x64_mov_rr32(&b, X64_RDX, h1);
             x64_neg32(&b, X64_RDX);
-            x64_test_rr32(&b, X64_RAX, X64_RAX);
-            x64_cmovcc32(&b, X64_CC_S, X64_RAX, X64_RDX);
-            x64_mov_rr32(&b, hd, X64_RAX);
+            x64_mov_rr32(&b, hd, h1);
+            x64_test_rr32(&b, hd, hd);
+            x64_cmovcc32(&b, X64_CC_S, hd, X64_RDX);
             break;
         }
         case VRD_IR_CLIP:
@@ -1291,11 +1319,22 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
                 x64_mov_rr32(&b, X64_RAX, h1);
                 x64_and_ri32(&b, X64_RAX, 0x7777u);
                 x64_store32(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, seg)), X64_RAX);
+                x64_load32(&b, X64_RDX, X64_RBP, off_cpu(offsetof(vrd_cpu, ic_key)));
+                x64_and_ri32(&b, X64_RDX, 0xffff0000u);
+                x64_or_rr32(&b, X64_RDX, X64_RAX);
+                x64_store32(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, ic_key)), X64_RDX);
                 break;
             }
             if (n->imm == 40u) {
                 int h1 = x64_ra_read(&ra, &b, n->src1, VRD_REG_NONE);
                 x64_store32(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, drawctl)), h1);
+                x64_mov_rr32(&b, X64_RAX, h1);
+                x64_and_ri32(&b, X64_RAX, 0x400fu);
+                x64_shl_ri32(&b, X64_RAX, 16u);
+                x64_load32(&b, X64_RDX, X64_RBP, off_cpu(offsetof(vrd_cpu, ic_key)));
+                x64_and_ri32(&b, X64_RDX, 0x0000ffffu);
+                x64_or_rr32(&b, X64_RDX, X64_RAX);
+                x64_store32(&b, X64_RBP, off_cpu(offsetof(vrd_cpu, ic_key)), X64_RDX);
                 break;
             }
             if (n->imm == 47u) {
@@ -1351,6 +1390,12 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             x64_or_mem32_imm(&b, X64_RBP,
                              off_cpu(offsetof(vrd_cpu, triangle_shadow_valid) + (index >> 5u) * 4u),
                              mask << (index & 31u));
+            if (index >= 4u && index <= 7u) {
+                const uint32_t clear_bits = (mask == 13u) ? 0x0du : (1u << (index - 4u));
+                x64_and_mem32_imm(&b, X64_RBP,
+                                  off_cpu(offsetof(vrd_cpu, triangle_shadow_iter_color)),
+                                  ~clear_bits);
+            }
             break;
         }
         case VRD_IR_FIFO_POP: {
@@ -1420,26 +1465,35 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
                 x64_mov_rr32(&b, X64_RAX, hv);
             }
             x64_ra_prepare_call(&ra, &b, false);
+            /* Fast direct call to cpu->spr_write(cpu->spr_user, idx & 0x3f, val) */
+            x64_load64(&b, X64_R11, X64_RBP, off_cpu(offsetof(vrd_cpu, spr_write)));
+            x64_test_rr64(&b, X64_R11, X64_R11);
+            size_t jz_no_spr = x64_jcc_rel32(&b, X64_CC_E, 0);
 #ifdef _WIN32
             if (n->src2 != VRD_REG_NONE)
                 x64_mov_rr32(&b, X64_ARG2, X64_RAX);
             else
                 x64_mov_ri32(&b, X64_ARG2, n->imm2);
-            if (n->src1 == VRD_REG_NONE)
-                x64_mov_ri32(&b, X64_ARG1, n->imm);
-            x64_mov_rr64(&b, X64_ARG0, X64_RBP);
-#else
             if (n->src1 != VRD_REG_NONE)
-                x64_mov_rr32(&b, X64_ARG1, X64_RDX);
+                x64_and_ri32(&b, X64_ARG1, 0xffu);
             else
-                x64_mov_ri32(&b, X64_ARG1, n->imm);
+                x64_mov_ri32(&b, X64_ARG1, n->imm & 0xffu);
+            x64_load64(&b, X64_ARG0, X64_RBP, off_cpu(offsetof(vrd_cpu, spr_user)));
+#else
+            if (n->src1 != VRD_REG_NONE) {
+                x64_mov_rr32(&b, X64_ARG1, X64_RDX);
+                x64_and_ri32(&b, X64_ARG1, 0xffu);
+            } else {
+                x64_mov_ri32(&b, X64_ARG1, n->imm & 0xffu);
+            }
             if (n->src2 != VRD_REG_NONE)
                 x64_mov_rr32(&b, X64_ARG2, X64_RAX);
             else
                 x64_mov_ri32(&b, X64_ARG2, n->imm2);
-            x64_mov_rr64(&b, X64_ARG0, X64_RBP);
+            x64_load64(&b, X64_ARG0, X64_RBP, off_cpu(offsetof(vrd_cpu, spr_user)));
 #endif
-            emit_call_helper(&b, VRD_H_SPR);
+            x64_call_r64(&b, X64_R11);
+            x64_patch_rel32(&b, jz_no_spr, b.pos);
             break;
         }
         case VRD_IR_GFX_CMD: {
@@ -1637,12 +1691,7 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
             x64_add_rr64(&b, X64_RCX, X64_RDX);
             x64_cmp_rm32(&b, X64_RAX, X64_RCX, (int32_t)offsetof(vrd_ic_entry, pc));
             size_t jne_pc = x64_jcc_rel32(&b, X64_CC_NE, 0);
-            x64_load32(&b, X64_RDX, X64_RBP, off_cpu(offsetof(vrd_cpu, seg)));
-            x64_and_ri32(&b, X64_RDX, 0x7777u);
-            x64_load32(&b, X64_R8, X64_RBP, off_cpu(offsetof(vrd_cpu, drawctl)));
-            x64_and_ri32(&b, X64_R8, 0x400fu);
-            x64_shl_ri32(&b, X64_R8, 16u);
-            x64_or_rr32(&b, X64_RDX, X64_R8);
+            x64_load32(&b, X64_RDX, X64_RBP, off_cpu(offsetof(vrd_cpu, ic_key)));
             x64_cmp_rm32(&b, X64_RDX, X64_RCX, (int32_t)offsetof(vrd_ic_entry, key));
             size_t jne_key = x64_jcc_rel32(&b, X64_CC_NE, 0);
             x64_load64(&b, X64_RCX, X64_RCX, (int32_t)offsetof(vrd_ic_entry, body));
@@ -1687,7 +1736,7 @@ bool vrd_x64_compile_block(vrd_jit *jit, const vrd_ir_block *ir, vrd_block *blk)
     for (unsigned i = 0u; i < slow_load_count; ++i)
         emit_slow_load(&b, ir, &slow_loads[i], zero_spill_loop, budget_reg);
     for (unsigned i = 0u; i < slow_fifo_count; ++i)
-        emit_slow_fifo(&b, jit, ir, &slow_fifos[i]);
+        emit_slow_fifo(&b, jit, ir, &slow_fifos[i], zero_spill_loop, budget_reg);
 
     if (b.overflow)
         return false;

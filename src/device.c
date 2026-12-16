@@ -272,6 +272,11 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "ATI 3D Rage Pro Turbo AGP (On-Board)", .new = "ATI Rage Pro Turbo AGP (On-Board)" },
         { .old = "Novell NE2100/NE1500T", .new = "Novell NE2100" },
         { .old = "Rendition Verite V2200 (experimental)", .new = "Rendition Verite V2200" },
+        { .old = "Tertiary IDE Controller", .new = "Tertiary IDE controller" },
+        { .old = "Quaternary IDE Controller", .new = "Quaternary IDE controller" },
+        { .old = "PC/AT XTIDE (Primary Only)", .new = "PC/AT XTIDE (primary only)" },
+        { .old = "CMD PCI-0648 (Tertiary and Quaternary)", .new = "CMD PCI-0648 (tertiary and quaternary)" },
+        { .old = "CMD PCI-0649 (Tertiary and Quaternary)", .new = "CMD PCI-0649 (tertiary and quaternary)" },
         { 0 }
     };
 
@@ -399,6 +404,19 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
     for (c = 0; c < DEVICE_MAX; c++) {
         if ((devices[c] == dev) && (device_state[c].local == init_dev->local) &&
             (device_state[c].inst == inst)) {
+            /*
+               A sub-device (RAMDAC, clock generator...) added with a plain
+               device_add() from the init of a second instance of a card
+               collides with the one the first card added. Give it the
+               instance of the device being initialized and look again.
+             */
+            if ((inst == 0) && (device_current.dev != NULL) && (device_current.instance > 0)) {
+                device_log("DEVICE: \"%s\" already exists, using parent instance %i\n",
+                           init_dev->name, device_current.instance);
+                inst = device_current.instance;
+                c    = -1;
+                continue;
+            }
             warning("DEVICE: Device \"%s\", local 0x%016" PRIX64 ", inst %i already exists!\n",
                        init_dev->name, (uint64_t) init_dev->local,
                        inst);
@@ -678,6 +696,19 @@ device_find_first_priv(uint32_t match_flags)
     }
 
     return ret;
+}
+
+/* The name of the device instance that owns this private data, if any: the
+   callers that bind a device to a bus only carry its private pointer. */
+const char *
+device_get_name_from_priv(void *priv)
+{
+    for (uint16_t c = 0; c < DEVICE_MAX; c++) {
+        if ((device_priv[c] == priv) && (devices[c] != NULL) && (devices[c]->name != NULL))
+            return devices[c]->name;
+    }
+
+    return NULL;
 }
 
 void *

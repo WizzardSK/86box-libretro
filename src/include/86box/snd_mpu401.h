@@ -21,6 +21,8 @@
 #ifndef SOUND_MPU401_H
 #define SOUND_MPU401_H
 
+#include <86box/midi.h>
+
 #define MPU401_VERSION      0x15
 #define MPU401_REVISION     0x01
 #define MPU401_QUEUE        32
@@ -38,6 +40,7 @@ typedef enum MpuMode {
 } MpuMode;
 
 #define M_MCA 0x10
+#define M_PC98 0x20 /* Do not install the ISA IMF player alias. */
 
 typedef enum MpuDataType {
     T_OVERFLOW,
@@ -100,6 +103,8 @@ typedef struct mpu_t {
         int      wsd;
         int      wsm;
         int      wsd_start;
+        unsigned int data_len;
+        unsigned int data_pos;
         int      run_irq;
         int      track_req;
         int      send_now;
@@ -169,6 +174,9 @@ typedef struct mpu_t {
         uint8_t  trmask;
         uint32_t key[4];
     } chanref[5], inputref[16];
+    midi_tx_t    tx;
+    uint8_t      tx_fifo[SYSEX_SIZE];
+    unsigned int tx_limit;
     pc_timer_t mpu401_event_callback;
     pc_timer_t mpu401_eoi_callback;
     void     (*ext_irq_update)(void *priv, int set);
@@ -193,11 +201,13 @@ extern uint8_t mpu401_read(uint16_t addr, void *priv);
 extern void    mpu401_setirq(mpu_t *mpu, int irq);
 extern void    mpu401_change_addr(mpu_t *mpu, uint16_t addr);
 extern void    mpu401_init(mpu_t *mpu, uint16_t addr, int irq, int mode, int receive_input);
+extern void    mpu401_reset(mpu_t *mpu);
 extern void    mpu401_device_add(void);
 extern void    mpu401_irq_attach(mpu_t *mpu, void (*ext_irq_update)(void *priv, int set), int (*ext_irq_pending)(void *priv), void *priv);
 extern void    mpu401_set_tx_cb(mpu_t *mpu, void (*tx_cb)(void *priv, uint8_t val), int (*tx_ready_cb)(void *priv), void *priv);
 extern void    mpu401_set_status_clear(mpu_t *mpu, uint8_t mask);
 
+extern int  MPU401_InputQueueRemain(void *priv);
 extern int  MPU401_InputSysex(void *priv, uint8_t *buffer, uint32_t len, int abort);
 extern void MPU401_InputMsg(void *priv, uint8_t *msg, uint32_t len);
 

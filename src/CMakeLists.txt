@@ -69,6 +69,7 @@ target_sources(86Box PRIVATE
     nvr_at.c
     nvr_ps2.c
     indicator.c
+    media.c
 )
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
@@ -163,6 +164,7 @@ target_link_libraries(86Box
     vid
     voodoo
     plat
+    plat_common
     ui
 )
 
@@ -379,8 +381,10 @@ if (APPLE)
     add_subdirectory(mac)
 endif()
 
+# The core brings its own platform layer (src/libretro)
 if(NOT LIBRETRO)
     add_subdirectory(osd)
+    add_subdirectory(plat)
 endif()
 
 if(LIBRETRO)
@@ -390,7 +394,7 @@ elseif (QT)
     add_subdirectory(qt)
 else()
     add_compile_definitions(USE_SDL_UI)
-    add_subdirectory(unix)
+    add_subdirectory(sdl)
 endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "NetBSD")

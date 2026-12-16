@@ -16,6 +16,7 @@
 #include <86box/rom.h>
 #include <86box/sound.h>
 #include <86box/snd_emu8k.h>
+#include <86box/snd_worker.h>
 #include <86box/timer.h>
 #include <86box/plat_unused.h>
 
@@ -138,8 +139,29 @@ enum {
 };
 
 static int random_helper = 0;
-int        dmareadbit    = 0;
-int        dmawritebit   = 0;
+
+#define EMU8K_ADVANCE_US 1000.0
+
+/* The output renders on the sound worker thread from a copy of the chip that
+   gets every register write at the same sample. The chip on the emulation
+   thread runs everything else as before but renders nothing: the voice
+   addresses, envelopes and the wall clock that the guest reads don't depend
+   on the rendered samples, and reads don't change anything that rendering
+   uses. */
+typedef struct emu8k_worker_t {
+    emu8k_t      render;
+    int          render_pos; /* The clock of the copy. */
+    snd_worker_t *worker;
+    pc_timer_t   advance_timer;
+} emu8k_worker_t;
+
+static void emu8k_run(emu8k_t *emu8k);
+
+static inline int
+emu8k_clock(const emu8k_t *emu8k)
+{
+    return (emu8k->clock != NULL) ? *emu8k->clock : wavetable_pos_global;
+}
 
 /* cubic and linear tables resolution. Note: higher than 10 does not improve the result. */
 #define CUBIC_RESOLUTION_LOG 10
@@ -1015,6 +1037,7 @@ EMU8K_READ_INTERP_LINEAR(emu8k_sample_read_t read_sample, const void *context, u
 }
 #endif
 
+#ifdef RESAMPLER_POINT3
 /* AWE32Emu: local addition, not upstream. Quadratic (Lagrange)
  * interpolation over three points - what the AWE32 documentation describes
  * as "3 Point sample interpolation" (Vu, Un-official AWE32 Programming
@@ -1036,7 +1059,9 @@ EMU8K_READ_INTERP_POINT3(emu8k_sample_read_t read_sample, const void *context, u
     const float  l2   = 0.5f * g * (g - 1.0f);
     return (int32_t) (a0 * l0 + a1 * l1 + a2 * l2);
 }
+#endif
 
+#ifdef RESAMPLER_SINC
 /* AWE32Emu: local addition, not upstream. Eight-point windowed sinc
  * (Blackman window) - the same formula as Interp::Sinc in AWE32Emu/src/
  * Emu8000.cpp, so both cores use literally the same maths.
@@ -1068,7 +1093,9 @@ EMU8K_READ_INTERP_SINC(emu8k_sample_read_t read_sample, const void *context, uin
     }
     return (int32_t) (norm > 1e-9 ? acc / norm : acc);
 }
+#endif
 
+#ifdef RESAMPLER_BSPLINE4
 /* AWE32Emu: cubic B-spline over four samples (an approximating, smoothing
  * kernel: it does not pass through the samples). Line out of the card,
  * AWETST28 block 44 (noise played -3 .. +2 octaves off its pitch): card -
@@ -1095,7 +1122,9 @@ EMU8K_READ_INTERP_BSPLINE4(emu8k_sample_read_t read_sample, const void *context,
     return (int32_t) ((u * u * u * p0 + (3.0f * g3 - 6.0f * g2 + 4.0f) * p1
                        + (-3.0f * g3 + 3.0f * g2 + 3.0f * g + 1.0f) * p2 + g3 * p3) / 6.0f);
 }
+#endif
 
+#ifdef RESAMPLER_CUBIC
 static inline int32_t
 EMU8K_READ_INTERP_CUBIC(emu8k_sample_read_t read_sample, const void *context, uint32_t int_addr, uint16_t fract)
 {
@@ -1126,6 +1155,7 @@ EMU8K_READ_INTERP_CUBIC(emu8k_sample_read_t read_sample, const void *context, ui
     dat2 = dat1 * table[0] + dat2 * table[1] + dat3 * table[2] + dat4 * table[3];
     return dat2;
 }
+#endif
 
 static inline void
 EMU8K_WRITE(emu8k_t *emu8k, uint32_t addr, uint16_t val)
@@ -1393,24 +1423,20 @@ emu8k_inw_untraced(uint16_t addr, void *priv)
 
                         /* Simulating empty/full bits by unsetting it once read. */
                         case 20:
-                            READ16(addr, emu8k->smalr | dmareadbit);
-                            /* xor with itself to set to zero faster. */
-                            dmareadbit ^= dmareadbit;
+                            READ16(addr, emu8k->smalr | emu8k->dmareadbit);
+                            emu8k->dmareadbit = 0;
                             return ret;
                         case 21:
-                            READ16(addr, emu8k->smarr | dmareadbit);
-                            /* xor with itself to set to zero faster.*/
-                            dmareadbit ^= dmareadbit;
+                            READ16(addr, emu8k->smarr | emu8k->dmareadbit);
+                            emu8k->dmareadbit = 0;
                             return ret;
                         case 22:
-                            READ16(addr, emu8k->smalw | dmawritebit);
-                            /*xor with itself to set to zero faster.*/
-                            dmawritebit ^= dmawritebit;
+                            READ16(addr, emu8k->smalw | emu8k->dmawritebit);
+                            emu8k->dmawritebit = 0;
                             return ret;
                         case 23:
-                            READ16(addr, emu8k->smarw | dmawritebit);
-                            /*xor with itself to set to zero faster.*/
-                            dmawritebit ^= dmawritebit;
+                            READ16(addr, emu8k->smarw | emu8k->dmawritebit);
+                            emu8k->dmawritebit = 0;
                             return ret;
 
                         case 26:
@@ -1519,9 +1545,13 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
 {
     emu8k_t *emu8k = (emu8k_t *) priv;
 
+    /* The worker's copy gets the write at the same sample. */
+    if (emu8k->wk != NULL)
+        snd_worker_write(((emu8k_worker_t *) emu8k->wk)->worker, emu8k_clock(emu8k), addr | ((uint32_t) val << 16), 0);
+
     /*TODO: I would like to not call this here, but i found it was needed or else cubic player would not finish opening (take a looot more of time than usual).
      * Basically, being here means that the audio is generated in the emulation thread, instead of the audio thread.*/
-    emu8k_update(emu8k);
+    emu8k_run(emu8k);
 
 #ifdef EMU8K_DEBUG_REGISTERS
     if (addr == 0xE22) {
@@ -1900,11 +1930,11 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
 
                         case 20: /*Top 8 bits are for Empty (MT) bit or non-addressable.*/
                             WRITE16(addr, emu8k->smalr, val & 0xFF);
-                            dmareadbit = 0x8000;
+                            emu8k->dmareadbit = 0x8000;
                             return;
                         case 21: /*Top 8 bits are for Empty (MT) bit or non-addressable.*/
                             WRITE16(addr, emu8k->smarr, val & 0xFF);
-                            dmareadbit = 0x8000;
+                            emu8k->dmareadbit = 0x8000;
                             return;
                         case 22: /*Top 8 bits are for full bit or non-addressable.*/
                             WRITE16(addr, emu8k->smalw, val & 0xFF);
@@ -1914,7 +1944,7 @@ emu8k_outw(uint16_t addr, uint16_t val, void *priv)
                             return;
 
                         case 26:
-                            dmawritebit = 0x8000;
+                            emu8k->dmawritebit = 0x8000;
                             EMU8K_WRITE(emu8k, emu8k->smarw, val);
                             emu8k->smarw++;
                             return;
@@ -2862,6 +2892,7 @@ emu8k_update_chunk(emu8k_t *emu8k, const int target)
         return;
 
     const int      num_samples = target - emu8k->pos;
+    const int      render      = (emu8k->wk == NULL); /* The worker's copy renders. */
     int32_t       *buf;
     emu8k_voice_t *emu_voice;
     int            pos;
@@ -2877,7 +2908,7 @@ emu8k_update_chunk(emu8k_t *emu8k, const int target)
             num_active++;
 
         for (pos = emu8k->pos; pos < target; pos++) {
-            if (emu_voice->cvcf_curr_volume) {
+            if (render && emu_voice->cvcf_curr_volume) {
                 int32_t dat = emu8k_voice_sample(emu_voice, emu8k_ram_sample, emu8k, WT_FREQ);
                 if ((emu8k->hwcf3 & 0x04) && !CCCA_DMA_ACTIVE(emu_voice->ccca))
                     emu8k_voice_mix(emu_voice, dat, &emu8k->buffer[pos * 2],
@@ -2938,7 +2969,7 @@ emu8k_update_chunk(emu8k_t *emu8k, const int target)
      * at every port write), and the chorus LFO and delay lines of the VM and
      * of a replay of the same trace drift apart (AWETST25 blocks 23, 26, 27). */
     (void) num_active;
-    {
+    if (render) {
         buf = &emu8k->buffer[emu8k->pos * 2];
 #ifdef REVERB_FITTED
         emu8k_work_reverb_fitted(emu8k, &emu8k->reverb_in_buffer[emu8k->pos], buf, num_samples); /* AWE32Emu */
@@ -3022,10 +3053,11 @@ emu8k_state_dump_write(emu8k_t *emu8k)
     }
 }
 
-void
-emu8k_update(emu8k_t *emu8k)
+/* Runs the chip up to its clock. */
+static void
+emu8k_run(emu8k_t *emu8k)
 {
-    const int clk = (emu8k->clock != NULL) ? *emu8k->clock : wavetable_pos_global;
+    const int clk = emu8k_clock(emu8k);
 
     if (!emu8k->state_dump) {
         const int before = emu8k->pos;
@@ -3048,9 +3080,96 @@ emu8k_update(emu8k_t *emu8k)
     }
 }
 
+/* Brings the output up to the clock, for the card to mix. */
+void
+emu8k_update(emu8k_t *emu8k)
+{
+    emu8k_worker_t *wk = (emu8k_worker_t *) emu8k->wk;
+
+    emu8k_run(emu8k);
+
+    if (wk != NULL) {
+        snd_worker_sync(wk->worker, emu8k->pos);
+        memcpy(emu8k->buffer, wk->render.buffer, emu8k->pos * 2 * sizeof(int32_t));
+    }
+}
+
+static void
+emu8k_worker_render(void *priv, UNUSED(int from), int to)
+{
+    emu8k_worker_t *wk = (emu8k_worker_t *) priv;
+
+    wk->render_pos = to;
+    emu8k_run(&wk->render);
+}
+
+static void
+emu8k_worker_apply(void *priv, uint32_t addr, UNUSED(uint8_t val))
+{
+    emu8k_worker_t *wk = (emu8k_worker_t *) priv;
+
+    emu8k_outw(addr & 0xffff, addr >> 16, &wk->render);
+}
+
+/* Lets the worker render ahead while the guest leaves the chip alone. */
+static void
+emu8k_worker_advance(void *priv)
+{
+    emu8k_t        *emu8k = (emu8k_t *) priv;
+    emu8k_worker_t *wk    = (emu8k_worker_t *) emu8k->wk;
+
+    snd_worker_advance(wk->worker, emu8k_clock(emu8k));
+    timer_on_auto(&wk->advance_timer, EMU8K_ADVANCE_US);
+}
+
+/* Renders the output on the sound worker from now on. Call after emu8k_init(),
+   on a chip only accessed through its ports. */
+void
+emu8k_use_worker(emu8k_t *emu8k)
+{
+    emu8k_worker_t *wk;
+
+    /* The state dump reads the chip that renders. */
+    if (emu8k->state_dump != NULL)
+        return;
+
+    wk               = (emu8k_worker_t *) calloc(1, sizeof(emu8k_worker_t));
+    wk->render       = *emu8k;
+    wk->render.clock = &wk->render_pos;
+    wk->render_pos   = emu8k->pos;
+
+    /* The copy has its own sample RAM; the ROM is only read. */
+    if (emu8k->ram != NULL) {
+        const size_t words = emu8k->ram_end_addr - EMU8K_RAM_MEM_START;
+
+        wk->render.ram = (int16_t *) malloc(words * sizeof(int16_t));
+        memcpy(wk->render.ram, emu8k->ram, words * sizeof(int16_t));
+        for (int i = 0; i < 0x100; i++) {
+            if ((emu8k->ram_pointers[i] >= emu8k->ram) && (emu8k->ram_pointers[i] < (emu8k->ram + words)))
+                wk->render.ram_pointers[i] = wk->render.ram + (emu8k->ram_pointers[i] - emu8k->ram);
+        }
+    }
+
+    wk->worker = snd_worker_create(wk, emu8k_worker_render, emu8k_worker_apply);
+    timer_add(&wk->advance_timer, emu8k_worker_advance, emu8k, 0);
+    timer_on_auto(&wk->advance_timer, EMU8K_ADVANCE_US);
+
+    emu8k->wk = wk;
+}
+
 void
 emu8k_reset_buffer(emu8k_t *emu8k)
 {
+    emu8k_worker_t *wk = (emu8k_worker_t *) emu8k->wk;
+
+    if (wk != NULL) {
+        /* The worker is idle after the sync, so its copy can be reset here. */
+        snd_worker_sync(wk->worker, emu8k->pos);
+        emu8k_reset_buffer(&wk->render);
+        wk->render_pos = 0;
+        snd_worker_reset(wk->worker);
+    }
+
     emu8k->pos = 0;
     memset(emu8k->buffer, 0, sizeof(emu8k->buffer));
     memset(emu8k->chorus_in_buffer, 0, sizeof(emu8k->chorus_in_buffer));
@@ -3341,6 +3460,16 @@ emu8k_init(emu8k_t *emu8k, uint16_t emu_addr, int onboard_ram)
 void
 emu8k_close(emu8k_t *emu8k)
 {
+    emu8k_worker_t *wk = (emu8k_worker_t *) emu8k->wk;
+
+    /* Before the ROM goes, the worker reads it. */
+    if (wk != NULL) {
+        snd_worker_close(wk->worker);
+        free(wk->render.ram);
+        free(wk);
+        emu8k->wk = NULL;
+    }
+
     if (emu8k->rom)
         free(emu8k->rom);
     if (emu8k->ram)

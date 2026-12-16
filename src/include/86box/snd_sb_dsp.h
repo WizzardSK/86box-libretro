@@ -1,6 +1,8 @@
 #ifndef SOUND_SND_SB_DSP_H
 #define SOUND_SND_SB_DSP_H
 
+#include <86box/midi.h>
+
 #include <86box/fifo.h>
 
 /*Sound Blaster Clones, for quirks*/
@@ -133,6 +135,7 @@ typedef struct sb_dsp_t {
 
     uint8_t sb_has_real_opl;
 
+    uint8_t asp_disabled; /* Optional socket unpopulated; old devices default to present. */
     uint8_t sb_asp_regs[256];
     uint8_t sb_asp_mode;
 
@@ -149,6 +152,12 @@ typedef struct sb_dsp_t {
     pc_timer_t output_timer;
     pc_timer_t input_timer;
 
+    /* Output before the current output transfer, and its samples so far. */
+    int16_t out_prev;
+    int16_t out_prev_l;
+    int16_t out_prev_r;
+    int     out_count;
+
     double sblatcho;
     double sblatchi;
 
@@ -159,6 +168,7 @@ typedef struct sb_dsp_t {
 
     int asp_data_len;
 
+    midi_tx_t  midi_tx;
     pc_timer_t wb_timer;
     int        wb_full;
 
@@ -288,6 +298,8 @@ extern void sb_dsp_setdma16_enabled(sb_dsp_t *dsp, int enabled);
 extern void sb_dsp_setdma16_supported(sb_dsp_t *dsp, int supported);
 extern void sb_dsp_setdma16_translate(sb_dsp_t *dsp, int translate);
 extern void sb_dsp_setaddr(sb_dsp_t *dsp, uint16_t addr);
+extern uint8_t sb_read(uint16_t addr, void *priv);
+extern void    sb_write(uint16_t addr, uint8_t val, void *priv);
 
 extern void sb_dsp_speed_changed(sb_dsp_t *dsp);
 

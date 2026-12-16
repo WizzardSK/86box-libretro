@@ -50,27 +50,31 @@ set(RDV2X_SOURCES
     src/graphics/software_triangle.c
     src/graphics/software_draw.c
     src/graphics/software_pixel.c
+    src/graphics/software_pixel_jit.c
     src/graphics/software_perspective.c
     src/memory_controller/memctl.c
     src/memory_controller/fabric.c
     src/dma/engine.c
     src/pci/config.c
-    src/video_input/vpx3225d.c
+    ../../vid_vpx3225d.c
     src/debug/trace.c
 )
 add_library(rdv2x STATIC ${RDV2X_SOURCES})
 option(RDV2X_THREADED_PIXELS "Run eligible Vérité rendering on host workers" ON)
+if(RDV2X_THREADED_PIXELS OR UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(rdv2x PRIVATE Threads::Threads)
+endif()
 if(RDV2X_THREADED_PIXELS)
     enable_language(CXX)
-    find_package(Threads REQUIRED)
     target_sources(rdv2x PRIVATE src/graphics/software_pixel_batch.c src/graphics/software_pixel_worker.cpp
                                 src/display/native_scanout.c)
     target_compile_features(rdv2x PRIVATE cxx_std_11)
     target_compile_definitions(rdv2x PUBLIC RDV2X_THREADED_PIXELS)
-    target_link_libraries(rdv2x PRIVATE Threads::Threads)
 endif()
 target_include_directories(rdv2x PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../include
     ${CMAKE_CURRENT_SOURCE_DIR}/dynarec/include
     ${CMAKE_CURRENT_SOURCE_DIR}/dynarec/src
 )
@@ -99,10 +103,16 @@ if(BUILD_TESTING)
     add_test(NAME rdv2x_uc_elf COMMAND rdv2x_uc_elf_tests)
     add_executable(rdv2x_software_draw_tests tests/test_software_draw.c)
     target_link_libraries(rdv2x_software_draw_tests PRIVATE rdv2x)
+    if(UNIX)
+        target_link_libraries(rdv2x_software_draw_tests PRIVATE Threads::Threads)
+    endif()
     add_test(NAME rdv2x_software_draw COMMAND rdv2x_software_draw_tests)
     add_executable(rdv2x_boot_rom_tests tests/test_boot_rom.c)
     target_link_libraries(rdv2x_boot_rom_tests PRIVATE rdv2x)
     add_test(NAME rdv2x_boot_rom COMMAND rdv2x_boot_rom_tests)
+    add_executable(rdv2x_creative_flash_tests tests/test_creative_flash.c)
+    target_link_libraries(rdv2x_creative_flash_tests PRIVATE rdv2x)
+    add_test(NAME rdv2x_creative_flash COMMAND rdv2x_creative_flash_tests)
     add_executable(rdv2x_pixel_registers_tests tests/test_pixel_registers.c)
     target_link_libraries(rdv2x_pixel_registers_tests PRIVATE rdv2x)
     add_test(NAME rdv2x_pixel_registers COMMAND rdv2x_pixel_registers_tests)

@@ -166,6 +166,14 @@ SettingsMachine::SettingsMachine(QWidget *parent)
             [this](int index) { preferredWaitStates = index; });
     connect(ui->checkBoxFPUSoftfloat, &QCheckBox::clicked, this,
             [this](bool checked) { preferSoftFloat = checked; });
+
+    preferEcc = mem_ecc != 0;
+    ui->spinBoxECCRate->setSuffix(tr(" per hour"));
+    ui->spinBoxECCRate->setValue(mem_ecc_rate);
+    connect(ui->checkBoxECC, &QCheckBox::clicked, this, [this](bool checked) {
+        preferEcc = checked;
+        updateEccControls(currentMachineId());
+    });
 #ifdef USE_DYNAREC
     preferDynarec = cpu_use_dynarec != 0;
     connect(ui->checkBoxDynamicRecompiler, &QCheckBox::clicked, this,
@@ -178,6 +186,7 @@ SettingsMachine::SettingsMachine(QWidget *parent)
     ui->comboBoxMachineType->setCurrentIndex(selectedMachineType);
 
     ui->checkBoxOverrideInterpreter->setChecked(cpu_override_interpreter ? true : false);
+    ui->checkBoxLegacy808x->setChecked(cpu_legacy_808x ? true : false);
     ui->checkBoxDebugRegs486->setChecked(cpu_debug_regs_486 ? true : false);
     ui->checkBoxWeitek->setChecked(weitek_fpu != 0);
 
@@ -208,6 +217,7 @@ SettingsMachine::changed()
     has_changed |= (cpu                        != ui->comboBoxSpeed->currentData().toInt());
     has_changed |= (fpu_type                   != ui->comboBoxFPU->currentData().toInt());
     has_changed |= (cpu_override_interpreter   != (ui->checkBoxOverrideInterpreter->isChecked() ? 1 : 0));
+    has_changed |= (cpu_legacy_808x            != (ui->checkBoxLegacy808x->isChecked() ? 1 : 0));
     has_changed |= (cpu_debug_regs_486         != (ui->checkBoxDebugRegs486->isChecked() ? 1 : 0));
     has_changed |= (weitek_fpu                 != ui->checkBoxWeitek->isChecked());
 #ifdef USE_DYNAREC
@@ -217,6 +227,8 @@ SettingsMachine::changed()
     has_changed |= (fpu_softfloat              != (ui->checkBoxFPUSoftfloat->isChecked() ? 1 : 0));
 
     has_changed |= (mem_size                   != selectedRamKiB());
+    has_changed |= (mem_ecc                    != (ui->checkBoxECC->isChecked() ? 1 : 0));
+    has_changed |= (mem_ecc_rate               != static_cast<uint32_t>(ui->spinBoxECCRate->value()));
 
     if (ui->comboBoxWaitStates->isEnabled())
         temp = ui->comboBoxWaitStates->currentData().toInt();
@@ -275,6 +287,19 @@ SettingsMachine::selectedRamKiB() const
     return minimum + ((ram - minimum) / granularity) * granularity;
 }
 
+/* ECC modules only for machines whose chipset emulates ECC; the error rate
+   only with them. */
+void
+SettingsMachine::updateEccControls(int machineId)
+{
+    const bool hasEcc = machine_has_flags_64(machineId, MACHINE_ECC);
+
+    ui->checkBoxECC->setEnabled(hasEcc);
+    ui->checkBoxECC->setChecked(hasEcc && preferEcc);
+    ui->labelECCRate->setEnabled(ui->checkBoxECC->isChecked());
+    ui->spinBoxECCRate->setEnabled(ui->checkBoxECC->isChecked());
+}
+
 void
 SettingsMachine::save(int soft)
 {
@@ -287,6 +312,7 @@ SettingsMachine::save(int soft)
     cpu                      = ui->comboBoxSpeed->currentData().toInt();
     fpu_type                 = ui->comboBoxFPU->currentData().toInt();
     cpu_override_interpreter = ui->checkBoxOverrideInterpreter->isChecked() ? 1 : 0;
+    cpu_legacy_808x          = ui->checkBoxLegacy808x->isChecked() ? 1 : 0;
     cpu_debug_regs_486       = ui->checkBoxDebugRegs486->isChecked() ? 1 : 0;
     weitek_fpu               = ui->checkBoxWeitek->isChecked();
 #ifdef USE_DYNAREC
@@ -295,7 +321,9 @@ SettingsMachine::save(int soft)
 #endif
     fpu_softfloat            = ui->checkBoxFPUSoftfloat->isChecked() ? 1 : 0;
 
-    mem_size = selectedRamKiB();
+    mem_size     = selectedRamKiB();
+    mem_ecc      = ui->checkBoxECC->isChecked() ? 1 : 0;
+    mem_ecc_rate = ui->spinBoxECCRate->value();
 
     if (ui->comboBoxWaitStates->isEnabled())
         cpu_waitstates = ui->comboBoxWaitStates->currentData().toInt();
@@ -407,6 +435,8 @@ SettingsMachine::on_comboBoxMachine_currentIndexChanged(int index)
         ramUnitKiB = divisor;
         ui->spinBoxRAM->setEnabled(machine_get_min_ram(machineId) != machine_get_max_ram(machineId));
 
+        updateEccControls(machineId);
+
         emit currentMachineChanged(machineId);
     }
 }
@@ -468,7 +498,18 @@ SettingsMachine::updateCpuSpeeds(int preferredSpeed)
     Models::Batch rows(model);
     for (int i = 0; cpuFamily->cpus[i].cpu_type != 0; ++i) {
         if (cpu_is_eligible(cpuFamily, i, machineId)) {
-            rows.add(QString::fromUtf8(cpuFamily->cpus[i].name), i);
+            auto    cpuName  = QString::fromUtf8(cpuFamily->cpus[i].name);
+            uint8_t cpuFlags = cpuFamily->cpus[i].cpu_flags;
+
+            if (cpuFlags & CPU_UNDERCLOCK)
+                cpuName = cpuName.append(" (%1)").arg(tr("Underclocked"));
+            else if (cpuFlags & CPU_OVERCLOCK)
+                cpuName = cpuName.append(" (%1)").arg(tr("Overclocked"));
+
+            if (cpuFlags & CPU_SAMPLE)
+                cpuName = cpuName.append(" (%1)").arg(tr("Engineering Sample"));
+
+            rows.add(cpuName, i);
             if (i == preferredSpeed)
                 selectedRow = eligibleRows;
             ++eligibleRows;

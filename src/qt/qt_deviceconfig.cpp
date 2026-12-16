@@ -49,6 +49,7 @@ extern "C" {
 #include <86box/ini.h>
 #include <86box/config.h>
 #include <86box/device.h>
+#include <86box/vid_pc98_wab.h>
 #include <86box/machine.h>
 #include <86box/mouse.h>
 #include <86box/midi_rtmidi.h>
@@ -62,6 +63,7 @@ extern "C" {
 }
 
 #include "qt_filefield.hpp"
+#include "qt_elidingcombobox.hpp"
 #include "qt_models_common.hpp"
 #include "qt_util.hpp"
 #include "qt_preferences.hpp"
@@ -301,14 +303,12 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
 
         int  value    = 0;
         auto selected = blank;
-        const QVariant staged = stagedConfig ? stagedConfig->value(QLatin1String(config->name)) : QVariant();
 
         switch (config_major_type) {
             default:
                 break;
             case CONFIG_TYPE_INT:
-                value = staged.isValid() ? staged.toInt()
-                                         : config_get_int(device_context->name, config->name, config->default_int);
+                value = config_get_int(device_context->name, config->name, config->default_int);
                 break;
             case CONFIG_TYPE_HEX16:
                 value = config_get_hex16(device_context->name, const_cast<char *>(config->name),
@@ -319,9 +319,8 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
                                          config->default_int);
                 break;
             case CONFIG_TYPE_STRING:
-                selected = staged.isValid() ? staged.toString()
-                                            : QString::fromUtf8(config_get_string(device_context->name, config->name,
-                                                                                 const_cast<char *>(config->default_string)));
+                selected = QString::fromUtf8(config_get_string(device_context->name, config->name,
+                                                                 const_cast<char *>(config->default_string)));
                 break;
         }
 
@@ -401,7 +400,15 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
             case CONFIG_HEX16:
             case CONFIG_HEX20:
                 {
-                    auto *cbox = new QComboBox();
+                    QComboBox *cbox;
+                    if (device_context->dev == &pc98_wab_device && !strcmp(config->name, "model")) {
+                        cbox = new ElidingComboBox();
+                        cbox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+                        cbox->setMinimumContentsLength(20);
+                        cbox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                    } else {
+                        cbox = new QComboBox();
+                    }
                     cbox->setObjectName(config->name);
                     cbox->setMaxVisibleItems(30);
                     auto *model        = cbox->model();
@@ -529,6 +536,19 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
                     formLayout->addRow(tr(config->description).append(colon), fileField);
                     break;
                 }
+            case CONFIG_DIRNAME:
+                {
+                    auto *fileField = new FileField(this);
+                    fileField->setObjectName(config->name);
+                    fileField->setFileName(selected);
+                    fileField->setDirectory(true);
+                    if (formLayout != ui->formLayout) {
+                        fileField->setMinimumWidth(fileField->minimumSizeHint().width());
+                        fileField->setMaximumWidth(QWIDGETSIZE_MAX);
+                    }
+                    formLayout->addRow(tr(config->description).append(colon), fileField);
+                    break;
+                }
             case CONFIG_STRING:
                 {
                     const auto lineEdit = new QLineEdit;
@@ -648,7 +668,7 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
 }
 
 int
-DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *settings, QVariantMap *stagedConfig)
+DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *settings)
 {
     const QString blank          = "";
 
@@ -671,7 +691,6 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
     bios_rows     = 0;
 
     DeviceConfig dc(settings);
-    dc.stagedConfig = stagedConfig;
     dc.setWindowTitle(tr("%1 Device Configuration").arg(DeviceName(device, device->internal_name, -1)));
 
     device_context_t device_context;
@@ -727,7 +746,50 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
         line->setFrameShape(QFrame::HLine);
         line->setFrameShadow(QFrame::Sunken);
         dc.ui->formLayout->insertRow(1, line);
-        dc.setFixedSize(dc.minimumSizeHint());
+        if (device == &pc98_wab_device) {
+            dc.setFixedWidth(qMin(640, util::screenOfWidget(&dc)->availableGeometry().width()));
+            auto *model = dc.findChild<QComboBox *>("model");
+            if (!pc98_wab_supports_a2(settings ? settings->currentMachine() : machine)) {
+                if (model->currentData().toInt() == PC98_WAB_A2)
+                    model->setCurrentIndex(model->findData(PC98_WAB_B3));
+                model->removeItem(model->findData(PC98_WAB_A2));
+            }
+            auto *window = dc.findChild<QComboBox *>("vram_addr");
+            auto *label = dc.ui->formLayout->labelForField(window);
+            auto *mbo_d = dc.findChild<QCheckBox *>("wsn_v_mbo_d");
+            auto *mbo_d_label = dc.ui->formLayout->labelForField(mbo_d);
+            auto *sro_f = dc.findChild<QCheckBox *>("wsn_v_sro_f");
+            auto *sro_f_label = dc.ui->formLayout->labelForField(sro_f);
+            const auto setRowVisible = [&dc](QWidget *field, QWidget *field_label, bool visible) {
+                if (!field)
+                    return;
+                if (visible && dc.ui->formLayout->indexOf(field) < 0)
+                    dc.ui->formLayout->addRow(field_label, field);
+                else if (!visible && dc.ui->formLayout->indexOf(field) >= 0) {
+                    const auto row = dc.ui->formLayout->takeRow(field);
+                    delete row.labelItem;
+                    delete row.fieldItem;
+                }
+                field->setVisible(visible);
+                if (field_label)
+                    field_label->setVisible(visible);
+            };
+            const auto updateWindow = [&dc, model, window, label, mbo_d, mbo_d_label, sro_f, sro_f_label, setRowVisible] {
+                const int cur = model->currentData().toInt();
+                const bool is_b3 = cur == PC98_WAB_B3;
+                const bool is_wsn_v = (cur == PC98_WAB_MELCO_WSN_V2) || (cur == PC98_WAB_MELCO_WSN_V4);
+                setRowVisible(window, label, is_b3);
+                setRowVisible(mbo_d, mbo_d_label, is_wsn_v);
+                setRowVisible(sro_f, sro_f_label, is_wsn_v);
+                dc.ui->formLayout->activate();
+                dc.ui->verticalLayout->activate();
+                dc.setFixedSize(dc.width(), dc.minimumSizeHint().height());
+            };
+            connect(model, QOverload<int>::of(&QComboBox::currentIndexChanged), &dc, updateWindow);
+            updateWindow();
+        } else {
+            dc.setFixedSize(dc.minimumSizeHint());
+        }
     }
 
     if (dc.exec() == QDialog::Accepted) {
@@ -739,23 +801,6 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
             if (config_type == CONFIG_GROUP || config_type == CONFIG_ADVANCED || config_type == CONFIG_DRIVER_COMPAT)
                 continue;
 
-            // These settings are committed by the parent dialog.
-            if (stagedConfig) {
-                auto option = stagedConfig->find(QLatin1String(config->name));
-                if (option != stagedConfig->end()) {
-                    switch (config->type) {
-                        case CONFIG_SELECTION:
-                            option.value() = dc.findChild<QComboBox *>(config->name)->currentData();
-                            continue;
-                        case CONFIG_FNAME:
-                            option.value() = dc.findChild<FileField *>(config->name)->fileName();
-                            continue;
-                        case CONFIG_STRING:
-                            option.value() = dc.findChild<QLineEdit *>(config->name)->text();
-                            continue;
-                    }
-                }
-            }
             const int config_major_type = (config_type >> CONFIG_SHIFT) << CONFIG_SHIFT;
 
             int  value    = 0;
@@ -876,6 +921,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         break;
                     }
                 case CONFIG_FNAME:
+                case CONFIG_DIRNAME:
                     {
                         auto *fbox     = dc.findChild<FileField *>(config->name);
                         auto  fileName = fbox->fileName().toUtf8();

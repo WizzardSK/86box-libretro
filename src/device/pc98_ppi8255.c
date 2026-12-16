@@ -1,4 +1,8 @@
-/* Clean Intel 8255A implementation for the PC-98 motherboard. */
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * 86Box    Intel 8255A core for the PC-9801-14.
+ */
 #include <string.h>
 #include <86box/pc98_ppi8255.h>
 

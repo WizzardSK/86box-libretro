@@ -32,7 +32,6 @@ video_timings_t timing_mach64_pci = { .type = VIDEO_PCI, .write_b = 2, .write_w 
 /* The Rage Pro, the same counts at the AGP's clock. */
 static video_timings_t timing_mach64_agp = { .type = VIDEO_AGP, .write_b = 2, .write_w = 2, .write_l = 1, .read_b = 20, .read_w = 20, .read_l = 21 };
 
-mach64_t *reset_state[2] = { NULL, NULL };
 
 /* DP_*_PIX_WIDTH: 0 mono, 1 4 bpp, 2 8 bpp, 3 15 bpp, 4 16 bpp, 6 32 bpp (RRG 3-39). */
 int mach64_width[8] = { WIDTH_1BIT, WIDTH_4BIT, 0, 1, 1, 2, 2, 0 };
@@ -41,7 +40,7 @@ int mach64_width[8] = { WIDTH_1BIT, WIDTH_4BIT, 0, 1, 1, 2, 2, 0 };
 int mach64_do_log = ENABLE_MACH64_LOG;
 
 void
-mach64_log(const char *fmt, ...);
+mach64_log(const char *fmt, ...)
 {
     va_list ap;
 
@@ -794,7 +793,7 @@ mach64_vga_write(uint32_t addr, uint8_t val, void *priv)
         svga_write(addr, val, priv);
         return;
     }
-    cycles -= svga->monitor->mon_video_timing_write_b;
+    cycles -= video_timing_get(&svga->timing)->write_b;
     addr = svga_decode_addr(svga, addr, 1);
     if (addr == 0xffffffff)
         return;
@@ -1348,9 +1347,10 @@ mach64_gtb_latched(uint32_t reg)
  * GP_IO (VT/RAGE RRG 4-4). ATI's software for the GT-B bit-bangs I2C on
  * its pins, the clock on B or A and the data on 4 or C; a pin's direction
  * bit is its data bit's plus 16, and a pin not driven floats high. The card
- * has one DDC bus, so both pairs drive it, wired-AND. The Rage Pro's BIOS
- * (Turbo 3.091, its VBE 4F15h) has the clock on D and the data on C, as the
- * VT3's; it waits for the clock to read high after letting it go.
+ * has one DDC bus, so every pin drives it, wired-AND. The 3D Rage II and
+ * II+ BIOSes' VBE 4F15h (BK3.8.0 gtsp1j, ARS2D) clock it on D and keep A
+ * and B inputs, as the Rage Pro's BIOS (Turbo 3.091) and the VT3 do; they
+ * wait for the clock to read high after letting it go.
  */
 #define GTB_GP_IO_SDA_4     (1 << 4)
 #define GTB_GP_IO_SCL_A     (1 << 10)
@@ -1405,7 +1405,8 @@ mach64_gtb_gp_io_drive(mach64_t *mach64)
     }
     i2c_gpio_set(mach64->i2c,
                  mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SCL_A, GTB_GP_IO_DIR_SCL_A) &&
-                     mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SCL_B, GTB_GP_IO_DIR_SCL_B),
+                     mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SCL_B, GTB_GP_IO_DIR_SCL_B) &&
+                     mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SCL_D, GTB_GP_IO_DIR_SCL_D),
                  mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SDA_4, GTB_GP_IO_DIR_SDA_4) &&
                      mach64_gtb_gp_io_pin(gp_io, GTB_GP_IO_SDA_C, GTB_GP_IO_DIR_SDA_C));
 }
@@ -1428,8 +1429,8 @@ mach64_gtb_gp_io_read(mach64_t *mach64, uint32_t addr)
         case 0: /* GP_IO_4 */
             ret = (ret & ~0x10) | (sda ? 0x10 : 0x00);
             break;
-        case 1: /* GP_IO_A and B, GP_IO_C */
-            ret = (ret & ~0x1c) | (scl ? 0x0c : 0x00) | (sda ? 0x10 : 0x00);
+        case 1: /* GP_IO_A and B, GP_IO_C, GP_IO_D */
+            ret = (ret & ~0x3c) | (scl ? 0x2c : 0x00) | (sda ? 0x10 : 0x00);
             break;
         default:
             break;
@@ -3225,7 +3226,7 @@ mach64_int_hwcursor_draw(svga_t *svga, int displine)
 
             y_pos = displine;
             x_pos = offset + svga->x_add;
-            p     = buffer32->line[y_pos];
+            p     = svga->monitor->target_buffer->line[y_pos];
 
             if (offset >= svga->hwcursor_latch.x) {
                 switch (comb) {
@@ -3262,6 +3263,23 @@ mach64_block_io(const mach64_t *mach64)
     if (mach64->fixed_io && ((mach64->block_decoded_io & 0xff00) != 0xff00))
         return mach64->fixed_io;
     return mach64->block_decoded_io;
+}
+
+/* Whether the block I/O base (PCI 14h) is there. The original 3D Rage has it
+   only while block decoding (PCI 40h bit 2) is on, and powers up with sparse
+   I/O: with it off, the BAR reads 0 and takes no writes. Its BIOSes (2.199,
+   2.221) test that: they write F000h and, reading 0 back, set 40h to 08h and
+   keep the sparse 2ECh. With a block base they look for a VT in all 255 other
+   blocks on every INT 10h A0xx call; Windows 95 traps each of those unowned
+   ports and queues an event for it, and with ATI's miniVDD making that call
+   during its init the events run out and Windows stops with a protection
+   error. */
+static int
+mach64_block_io_bar(const mach64_t *mach64)
+{
+    if (mach64->type < MACH64_CT)
+        return 0;
+    return (mach64->type != MACH64_GT) || mach64->use_block_decoded_io;
 }
 
 static void
@@ -3347,7 +3365,7 @@ mach64_read_linear(uint32_t addr, void *priv)
 {
     const svga_t *svga = (svga_t *) priv;
 
-    cycles -= svga->monitor->mon_video_timing_read_b;
+    cycles -= video_timing_get(&svga->timing)->read_b;
 
     addr &= svga->decode_mask;
     if (addr >= svga->vram_max)
@@ -3361,7 +3379,7 @@ mach64_readw_linear(uint32_t addr, void *priv)
 {
     svga_t *svga = (svga_t *) priv;
 
-    cycles -= svga->monitor->mon_video_timing_read_w;
+    cycles -= video_timing_get(&svga->timing)->read_w;
 
     addr &= svga->decode_mask;
     if (addr >= svga->vram_max)
@@ -3375,7 +3393,7 @@ mach64_readl_linear(uint32_t addr, void *priv)
 {
     svga_t *svga = (svga_t *) priv;
 
-    cycles -= svga->monitor->mon_video_timing_read_l;
+    cycles -= video_timing_get(&svga->timing)->read_l;
 
     addr &= svga->decode_mask;
     if (addr >= svga->vram_max)
@@ -3388,7 +3406,7 @@ static void
 mach64_write_linear(uint32_t addr, uint8_t val, void *priv)
 {
     svga_t *svga = (svga_t *) priv;
-    cycles -= svga->monitor->mon_video_timing_write_b;
+    cycles -= video_timing_get(&svga->timing)->write_b;
 
     addr &= svga->decode_mask;
     if (addr >= svga->vram_max)
@@ -3403,7 +3421,7 @@ mach64_writew_linear(uint32_t addr, uint16_t val, void *priv)
 {
     svga_t *svga = (svga_t *) priv;
 
-    cycles -= svga->monitor->mon_video_timing_write_w;
+    cycles -= video_timing_get(&svga->timing)->write_w;
 
     addr &= svga->decode_mask;
     if (addr >= svga->vram_max)
@@ -3419,7 +3437,7 @@ mach64_writel_linear(uint32_t addr, uint32_t val, void *priv)
     svga_t   *svga   = (svga_t *) priv;
     mach64_t *mach64 = (mach64_t *) svga->priv;
 
-    cycles -= svga->monitor->mon_video_timing_write_l;
+    cycles -= video_timing_get(&svga->timing)->write_l;
 
     if (((mach64->scaler_yuv_aper >> 4) & 0xc) && !!(addr & 0x800000) == !(mach64->scaler_yuv_aper & 0x20)) {
         uint32_t offset_from_base = addr & 0x7FFFFF;
@@ -3469,7 +3487,7 @@ mach64_reg_readb(uint32_t addr, void *priv)
 {
     const mach64_t *mach64 = (mach64_t *) priv;
 
-    cycles -= mach64->svga.monitor->mon_video_timing_read_b;
+    cycles -= video_timing_get(&mach64->svga.timing)->read_b;
     return mach64_ext_readb(addr, priv);
 }
 
@@ -3478,7 +3496,7 @@ mach64_reg_readw(uint32_t addr, void *priv)
 {
     const mach64_t *mach64 = (mach64_t *) priv;
 
-    cycles -= mach64->svga.monitor->mon_video_timing_read_w;
+    cycles -= video_timing_get(&mach64->svga.timing)->read_w;
     return mach64_ext_readw(addr, priv);
 }
 
@@ -3487,7 +3505,7 @@ mach64_reg_readl(uint32_t addr, void *priv)
 {
     const mach64_t *mach64 = (mach64_t *) priv;
 
-    cycles -= mach64->svga.monitor->mon_video_timing_read_l;
+    cycles -= video_timing_get(&mach64->svga.timing)->read_l;
     return mach64_ext_readl(addr, priv);
 }
 
@@ -3694,19 +3712,19 @@ mach64_pci_read(UNUSED(int func), int addr, UNUSED(int len), void *priv)
         case PCI_REG_BAR0_BYTE3:
             return mach64->linear_base >> 24;
         case PCI_REG_BAR1_BYTE0:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 return 0x01; /*Block decoded IO address*/
             return 0x00;
         case PCI_REG_BAR1_BYTE1:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 return mach64_block_io(mach64) >> 8;
             return 0x00;
         case PCI_REG_BAR1_BYTE2:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 return mach64_block_io(mach64) >> 16;
             return 0x00;
         case PCI_REG_BAR1_BYTE3:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 return mach64_block_io(mach64) >> 24;
             return 0x00;
         case PCI_REG_BAR2_BYTE0 ... PCI_REG_BAR2_BYTE3:
@@ -3801,15 +3819,15 @@ mach64_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, void 
             mach64_updatemapping(mach64);
             break;
         case PCI_REG_BAR1_BYTE1:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 mach64->block_decoded_io = (mach64->block_decoded_io & 0xffff00ff) | (val << 8);
             break;
         case PCI_REG_BAR1_BYTE2:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 mach64->block_decoded_io = (mach64->block_decoded_io & 0xff00ffff) | (val << 16);
             break;
         case PCI_REG_BAR1_BYTE3:
-            if (mach64->type >= MACH64_CT)
+            if (mach64_block_io_bar(mach64))
                 mach64->block_decoded_io = (mach64->block_decoded_io & 0x00ffffff) | (val << 24);
             break;
         case PCI_REG_BAR2_BYTE0 ... PCI_REG_BAR2_BYTE3:
@@ -3886,17 +3904,17 @@ mach64_disable_handlers(mach64_t *dev)
         mem_mapping_disable(&dev->aux_mapping);
 
     /* Save all the mappings and the timers because they are part of linked lists. */
-    reset_state[dev->svga.monitor_index]->linear_mapping            = dev->linear_mapping;
-    reset_state[dev->svga.monitor_index]->linear_mapping_big_endian = dev->linear_mapping_big_endian;
-    reset_state[dev->svga.monitor_index]->mmio_mapping              = dev->mmio_mapping;
-    reset_state[dev->svga.monitor_index]->mmio_linear_mapping       = dev->mmio_linear_mapping;
-    reset_state[dev->svga.monitor_index]->svga.mapping              = dev->svga.mapping;
-    reset_state[dev->svga.monitor_index]->bios_rom.mapping          = dev->bios_rom.mapping;
-    reset_state[dev->svga.monitor_index]->aux_mapping               = dev->aux_mapping;
+    dev->reset_state->linear_mapping            = dev->linear_mapping;
+    dev->reset_state->linear_mapping_big_endian = dev->linear_mapping_big_endian;
+    dev->reset_state->mmio_mapping              = dev->mmio_mapping;
+    dev->reset_state->mmio_linear_mapping       = dev->mmio_linear_mapping;
+    dev->reset_state->svga.mapping              = dev->svga.mapping;
+    dev->reset_state->bios_rom.mapping          = dev->bios_rom.mapping;
+    dev->reset_state->aux_mapping               = dev->aux_mapping;
 
-    reset_state[dev->svga.monitor_index]->svga.timer      = dev->svga.timer;
-    reset_state[dev->svga.monitor_index]->svga.timer_8514 = dev->svga.timer_8514;
-    reset_state[dev->svga.monitor_index]->svga.timer_xga  = dev->svga.timer_xga;
+    dev->reset_state->svga.timer      = dev->svga.timer;
+    dev->reset_state->svga.timer_8514 = dev->svga.timer_8514;
+    dev->reset_state->svga.timer_xga  = dev->svga.timer_xga;
 }
 
 static void
@@ -3904,7 +3922,7 @@ mach64_reset(void *priv)
 {
     mach64_t *dev = (mach64_t *) priv;
 
-    if (reset_state[dev->svga.monitor_index] != NULL) {
+    if (dev->reset_state != NULL) {
         mutex_t *fifo_mutex = dev->fifo_mutex;
 
         /* The FIFO thread runs entries under this; the struct is rewritten
@@ -3914,10 +3932,10 @@ mach64_reset(void *priv)
         dev->blitter_busy                              = 0;
         dev->fifo_write_idx                            = 0;
         dev->fifo_read_idx                             = 0;
-        reset_state[dev->svga.monitor_index]->eeprom   = dev->eeprom;
-        reset_state[dev->svga.monitor_index]->pci_slot = dev->pci_slot;
+        dev->reset_state->eeprom   = dev->eeprom;
+        dev->reset_state->pci_slot = dev->pci_slot;
 
-        *dev = *reset_state[dev->svga.monitor_index];
+        *dev = *dev->reset_state;
         mach64_idct_reset(dev);
         mach64_io_map(dev);
         memset(dev->svga.vram, 0, dev->svga.vram_max);
@@ -3935,7 +3953,7 @@ mach64_common_init(const device_t *info)
 {
     svga_t   *svga;
     mach64_t *mach64 = calloc(1, sizeof(mach64_t));
-    reset_state[monitor_index_global] = calloc(1, sizeof(mach64_t));
+    mach64->reset_state = calloc(1, sizeof(mach64_t));
 
     svga = &mach64->svga;
 
@@ -4051,11 +4069,11 @@ mach64gx_init(const device_t *info)
         mach64->isa_irq = device_get_config_int("irq");
 
     if (info->flags & DEVICE_ISA16)
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, mach64->isa_8bit ? &timing_mach64_isa8 : &timing_mach64_isa);
+        video_inform_card(&mach64->svga.timing, mach64->isa_8bit ? &timing_mach64_isa8 : &timing_mach64_isa, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
     else if (info->flags & DEVICE_PCI)
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_pci);
+        video_inform_card(&mach64->svga.timing, &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
     else
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_vlb);
+        video_inform_card(&mach64->svga.timing, &timing_mach64_vlb, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci            = !!(info->flags & DEVICE_PCI);
     mach64->vlb            = !!(info->flags & DEVICE_VLB);
@@ -4102,7 +4120,7 @@ mach64gx_init(const device_t *info)
         }
     }
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 static void *
@@ -4116,7 +4134,7 @@ mach64ct_init(const device_t *info)
     svga->hwcursor.cur_ysize = 64;
     svga->hwcursor.cur_xsize = 64;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_pci);
+    video_inform_card(&mach64->svga.timing, &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci                  = 1;
     mach64->vlb                  = 0;
@@ -4136,7 +4154,7 @@ mach64ct_init(const device_t *info)
     svga->vblank_start = mach64_vblank_start;
     svga->adv_flags |= FLAG_PANNING_ATI;
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 static void *
@@ -4150,7 +4168,7 @@ mach64vt_init(const device_t *info)
     svga->hwcursor.cur_ysize = 64;
     svga->hwcursor.cur_xsize = 64;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_pci);
+    video_inform_card(&mach64->svga.timing, &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci                  = 1;
     mach64->vlb                  = 0;
@@ -4169,7 +4187,7 @@ mach64vt_init(const device_t *info)
     svga->vblank_start = mach64_vblank_start;
     svga->adv_flags   |= FLAG_PANNING_ATI;
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 static void *
@@ -4183,7 +4201,7 @@ mach64vt2_init(const device_t *info)
     svga->hwcursor.cur_ysize = 64;
     svga->hwcursor.cur_xsize = 64;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_pci);
+    video_inform_card(&mach64->svga.timing, &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci                  = 1;
     mach64->vlb                  = 0;
@@ -4202,7 +4220,7 @@ mach64vt2_init(const device_t *info)
     svga->vblank_start = mach64_vblank_start;
     svga->adv_flags   |= FLAG_PANNING_ATI;
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 
@@ -4225,18 +4243,26 @@ mach64gtb_init(const device_t *info)
     svga->hwcursor.cur_ysize = 64;
     svga->hwcursor.cur_xsize = 64;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, (info->flags & DEVICE_AGP) ? &timing_mach64_agp : &timing_mach64_pci);
+    video_inform_card(&mach64->svga.timing, (info->flags & DEVICE_AGP) ? &timing_mach64_agp : &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci                           = 1;
     mach64->vlb                           = 0;
     mach64->pci_id                        = (original || rage2) ? 0x4754 : 0x4755;
-    mach64->config_chip_id                = ((original ? 0x40u : 0x9au) << 24) | mach64->pci_id;
+    /* CFG_CHIP_REV (31:24), also the PCI revision: the 3D Rage is 48h,
+       CFG_CHIP_VERSION (26:24) 0, and the GT-B 9Ah, version 2. HWiNFO names
+       a 4754h part the 3D Rage only at revision 48h and the Rage II at any
+       other; its BIOS checks only the chip type. */
+    mach64->config_chip_id                = ((original ? 0x48u : 0x9au) << 24) | mach64->pci_id;
     if (info->local & MACH64_FLAG_RAGE2C) {
         /* The 3D Rage IIC (PCI PQFP), "GV". Midway TouchMaster II's
            kernel only attaches to this ID, and hard-codes the block I/O at D800h. */
         mach64->rage2c        = 1;
         mach64->agp           = !!(info->flags & DEVICE_AGP);
         mach64->pci_id        = mach64->agp ? 0x475a : 0x4756;
+        /* The Dell OptiPlex E1, TriGem Como and Delhi-III BIOS ROMs carry a video
+           BIOS for 4757h ("GW"). */
+        if (info->local & MACH64_FLAG_ONBOARD)
+            mach64->pci_id = 0x4757;
         /* ATI PRG Appendix B BIOS ASIC code 473Ah: IIC, not II+ (479Ah).
            The AGP IIC is PCI-66/FRAME only (AMD article 18872), so it has
            neither the Pro's AGP capability nor its texture/setup engine. */
@@ -4258,8 +4284,12 @@ mach64gtb_init(const device_t *info)
         mach64->mem_cntl = mach64->vram_size + 3;
     else
         mach64->mem_cntl = 11 + ((mach64->vram_size - 8) / 2);
-    if (mach64->rage2c)
-        mach64->config_stat0 = device_get_bios_local(info, device_get_config_bios("bios_ver")) | (1 << 4);
+    if (mach64->rage2c) {
+        if (info->local & MACH64_FLAG_ONBOARD)
+            mach64->config_stat0 = 4 | (1 << 4); /* SDRAM; there is no BIOS list to take it from. */
+        else
+            mach64->config_stat0 = device_get_bios_local(info, device_get_config_bios("bios_ver")) | (1 << 4);
+    }
     if (info->local & MACH64_FLAG_RAGEPRO) {
         /* The 3D Rage Pro: the GT-B's 2D and 3D engines and
            front-end scaler with its own setup engine, second texture, bus
@@ -4317,8 +4347,9 @@ mach64gtb_init(const device_t *info)
         }
         mach64_ragepro_reset(mach64);
     }
-    mach64->use_block_decoded_io          = 4;
-    mach64->pci_regs[MACH64_PCI_IOCONFIG] = 4;
+    /* The original 3D Rage powers up with sparse I/O (mach64_block_io_bar). */
+    mach64->use_block_decoded_io          = original ? 0 : 4;
+    mach64->pci_regs[MACH64_PCI_IOCONFIG] = original ? 0 : 4;
     mach64->genena                        = 0x08;
     mach64->genvs                         = 0x01;
 
@@ -4329,6 +4360,7 @@ mach64gtb_init(const device_t *info)
     if (info->local & MACH64_FLAG_ONBOARD)
         /* On-board: the video BIOS is part of the system BIOS. */
         ati_eeprom_load(&mach64->eeprom, (info->local & MACH64_FLAG_RAGEPRO) ? "mach64ragepro_onboard.nvr" :
+                                         (info->local & MACH64_FLAG_RAGE2C) ? "mach64rage2c_onboard.nvr" :
                                          original ? "mach64rage_onboard.nvr" : rage2 ? "mach64rage2_onboard.nvr" : "mach64rage2p_onboard.nvr", 1);
     else if (info->local & MACH64_FLAG_RAGEXL) {
         /* The Rage XL card's BIOS in the 64K ROM BAR: the whole part is
@@ -4384,7 +4416,7 @@ mach64gtb_init(const device_t *info)
     svga->vblank_start = mach64_vblank_start;
     svga->adv_flags   |= FLAG_PANNING_ATI;
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 
@@ -4399,7 +4431,7 @@ mach64vt3_onboard_init(const device_t *info)
     svga->hwcursor.cur_ysize = 64;
     svga->hwcursor.cur_xsize = 64;
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_mach64_pci);
+    video_inform_card(&mach64->svga.timing, &timing_mach64_pci, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     mach64->pci                  = 1;
     mach64->vlb                  = 0;
@@ -4414,7 +4446,7 @@ mach64vt3_onboard_init(const device_t *info)
     svga->vblank_start = mach64_vblank_start;
     svga->adv_flags   |= FLAG_PANNING_ATI;
 
-    *reset_state[monitor_index_global] = *mach64;
+    *mach64->reset_state = *mach64;
     return mach64;
 }
 
@@ -4498,7 +4530,7 @@ mach64_close(void *priv)
     i2c_gpio_close(mach64->i2c);
     i2c_gpio_close(mach64->i2c_tv);
 
-    free(reset_state[mach64->svga.monitor_index]);
+    free(mach64->reset_state);
     free(mach64);
 }
 
@@ -5359,6 +5391,57 @@ static const device_config_t mach64gtb_onboard_config[] = {
     { .name = "", .description = "", .type = CONFIG_END }
 };
 
+static const device_config_t mach64gtc_agp_onboard_config[] = {
+    {
+        .name           = "memory",
+        .description    = "Memory size",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 2,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "2 MB", .value = 2 },
+            { .description = "4 MB", .value = 4 },
+            { .description = "8 MB", .value = 8 },
+            { .description = ""                 }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "render_threads",
+        .description    = "Render threads",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 2,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "1", .value = 1 },
+            { .description = "2", .value = 2 },
+            { .description = "4", .value = 4 },
+            { .description = ""              }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "fixed_io",
+        .description    = "I/O base",
+        .type           = CONFIG_HEX16,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Assigned by the BIOS",          .value = 0x0000 },
+            { .description = "D800h (Midway TouchMaster II)", .value = 0xd800 },
+            { .description = ""                                               }
+        },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+};
+
 // clang-format on
 
 const device_t mach64gx_isa_device = {
@@ -5705,6 +5788,20 @@ const device_t mach64gtb_onboard_device = {
     .speed_changed = mach64_speed_changed,
     .force_redraw  = mach64_force_redraw,
     .config        = mach64gtb_onboard_config
+};
+
+const device_t mach64gtc_agp_onboard_device = {
+    .name          = "ATI Rage IIc AGP (On-Board)",
+    .internal_name = "mach64_rage2c_agp_onboard",
+    .flags         = DEVICE_AGP,
+    .local         = MACH64_GTB | MACH64_FLAG_RAGE2C | MACH64_FLAG_ONBOARD,
+    .init          = mach64gtb_init,
+    .close         = mach64_close,
+    .reset         = mach64_reset,
+    .available     = NULL,
+    .speed_changed = mach64_speed_changed,
+    .force_redraw  = mach64_force_redraw,
+    .config        = mach64gtc_agp_onboard_config
 };
 
 const device_t mach64vt3_onboard_device = {

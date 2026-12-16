@@ -123,6 +123,9 @@ enum {
 #define CPU_REQUIRES_DYNAREC 2
 #define CPU_ALTERNATE_XTAL   4
 #define CPU_FIXED_MULTIPLIER 8
+#define CPU_OVERCLOCK        16
+#define CPU_UNDERCLOCK       32
+#define CPU_SAMPLE           64
 
 typedef struct fpu_t {
     const char *name;
@@ -185,6 +188,7 @@ extern int                fpu_get_type_from_index(const cpu_family_t *cpu_family
                                                   int cpu, int c);
 
 extern int                cpu_override_interpreter;
+extern int                cpu_legacy_808x;
 
 extern int                cpu_dyn_accurate_fpu_env;
 extern int                cpu_dyn_block_link;

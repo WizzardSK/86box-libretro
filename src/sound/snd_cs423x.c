@@ -129,6 +129,7 @@ typedef struct cs423x_t {
     ad1848_t ad1848;
     sb_t    *sb;
     void    *src_snd;
+    void    *line_mon; /* the mixers playing the line in */
     void    *src_music;
     void    *gameport;
     void    *i2c;
@@ -667,7 +668,7 @@ cs423x_record_aa_step(ad1848_t *ad1848, int ch, double x)
 }
 
 static void
-cs423x_put_buffer(int16_t *buffer, int len, void *priv)
+cs423x_put_buffer(int16_t *host, int16_t *line, int len, void *priv)
 {
     cs423x_t *cs423x = (cs423x_t *) priv;
 
@@ -721,7 +722,16 @@ cs423x_put_buffer(int16_t *buffer, int len, void *priv)
     gain_l = cs423x->ad1848.regs[0] & 0x0f;
     gain_r = cs423x->ad1848.regs[1] & 0x0f;
 
-    if (cs423x->type >= CRYSTAL_CS4236B) {
+    if (!(cs423x->regs[7] & 0x80)) {
+        /* SBPro context: the chip shadows the SBPro mixer's input select (0Ch) into the codec */
+        const sb_ct1345_mixer_t *mixer = &cs423x->sb->mixer_sbpro;
+
+        sel_l_mic   = (mixer->input_selector == INPUT_MIC) ? 1 : 0;
+        sel_l_linel = (mixer->input_selector & INPUT_LINE_L) ? 1 : 0;
+
+        sel_r_mic   = sel_l_mic;
+        sel_r_liner = (mixer->input_selector & INPUT_LINE_R) ? 1 : 0;
+    } else if (cs423x->type >= CRYSTAL_CS4236B) {
         sel_l_mic   = (((cs423x->ad1848.xregs[2] & 0x80) == 0x80) ? 0 : 1);
         sel_l_linel = (((cs423x->ad1848.regs[2] & 0x40) == 0x40) ? 0 : 1);
 
@@ -729,18 +739,18 @@ cs423x_put_buffer(int16_t *buffer, int len, void *priv)
         sel_r_liner = (((cs423x->ad1848.regs[3] & 0x40) == 0x40) ? 0 : 1);
     } else {
         sel_l_mic   = (((cs423x->ad1848.regs[0] & 0xc0) == 0x80) ? 1 : 0);
-        sel_l_linel = (((cs423x->ad1848.regs[0] & 0xc0) == 0x40) ? 1 : 0);
+        sel_l_linel = (((cs423x->ad1848.regs[0] & 0xc0) == 0x00) ? 1 : 0);
 
         sel_r_mic   = (((cs423x->ad1848.regs[1] & 0xc0) == 0x80) ? 1 : 0);
-        sel_r_liner = (((cs423x->ad1848.regs[1] & 0xc0) == 0x40) ? 1 : 0);
+        sel_r_liner = (((cs423x->ad1848.regs[1] & 0xc0) == 0x00) ? 1 : 0);
     }
 
     for (c = 0; c < len * 2; c += 2) {
-        const int32_t cap_l = (int32_t) buffer[c];
-        const int32_t cap_r = (int32_t) buffer[c + 1];
+        const int32_t cap_l = (int32_t) line[c];
+        const int32_t cap_r = (int32_t) line[c + 1];
 
-        /* mic is the mono sum of line-in. truncating division for dc symmetry */
-        const int32_t mic = (cap_l + cap_r) / 2;
+        /* mic is the host's input, mixed to mono. truncating division for dc symmetry */
+        const int32_t mic = ((int32_t) host[c] + (int32_t) host[c + 1]) / 2;
 
         int32_t mix_l = (mic * sel_l_mic) + (cap_l * sel_l_linel);
         int32_t mix_r = (mic * sel_r_mic) + (cap_r * sel_r_liner);
@@ -803,8 +813,6 @@ cs423x_get_buffer(int32_t *buffer, uint16_t len, void *priv)
 {
     cs423x_t       *dev = (cs423x_t *) priv;
 
-    sound_source_set_rate(dev->src_snd, (dev->ad1848.enable && dev->ad1848.freq > 0) ? (double) dev->ad1848.freq : 0.0);
-
     /* Output audio from the WSS codec. */
     ad1848_update(&dev->ad1848);
 
@@ -817,6 +825,21 @@ cs423x_get_buffer(int32_t *buffer, uint16_t len, void *priv)
     }
 
     dev->ad1848.pos = 0;
+}
+
+/* Line In into the output mix, following the mixer CD audio follows: the
+   codec's line input (I18/I19; CD audio has AUX2, the synth AUX1) in the
+   WSS context, the SB Pro mixer's line volume (2Eh) and master in the SB
+   context. */
+static void
+cs423x_line_gain(void *priv, double *l, double *r)
+{
+    const cs423x_t *dev = (const cs423x_t *) priv;
+
+    if (dev->regs[7] & 0x80)
+        ad1848_line_gain((void *) &dev->ad1848, l, r);
+    else
+        sb_line_gain_sbpro(dev->sb, l, r);
 }
 
 static void
@@ -1242,6 +1265,8 @@ cs423x_init(const device_t *info)
 
     /* Initialize SBPro codec. The WSS codec is initialized later by cs423x_reset */
     dev->sb = device_add_inst(&sb_pro_compat_device, 1);
+    dev->sb->mpu->tx_limit = 16; /* Crystal MPU-401 transmit FIFO */
+    dev->sb->crystal_dac   = 1;  /* SBPro audio plays through the codec's DAC */
     sound_set_cd_audio_filter(sbpro_filter_cd_audio, dev->sb); /* CD audio filter for the default context */
     /* Init the SBPro OPL3 since sb_pro_compat_init does not */
     dev->sb->src_music = sound_source_add_stream(I_MUSIC, sb_get_music_buffer_sbpro, dev->sb);
@@ -1253,9 +1278,19 @@ cs423x_init(const device_t *info)
     dev->src_snd      = sound_source_add_stream(I_NORMAL, cs423x_get_buffer, dev);
     sound_source_set_label(dev->src_snd, "WSS");
     dev->ad1848.clock = sound_source_get_pos_ptr(dev->src_snd);
+    ad1848_set_source(&dev->ad1848, dev->src_snd);
     dev->src_music    = sound_source_add_stream(I_MUSIC, cs423x_get_music_buffer, dev);
-    sound_in_add_handler(cs423x_put_buffer, dev);
+    /* The codec's ADC records for both contexts: cs423x_put_buffer fills the
+       SBPro record buffer too, so the SBPro device must not fill it as well. */
+    sound_in_remove_split_handler(sb_put_buffer_sbpro, dev->sb);
+    sound_in_add_split_handler(cs423x_put_buffer, dev);
     sound_in_start_input();
+
+    /* One monitor for both contexts, in place of the SB Pro's own. */
+    dev->ad1848.line_reg = AD1848_LINE_IN;
+    sound_line_monitor_remove(dev->sb->line_mon);
+    dev->sb->line_mon = NULL;
+    dev->line_mon     = sound_line_monitor_add(cs423x_line_gain, dev);
 
     /* Add Control/RAM backdoor handlers for CS4235. */
     dev->ad1848.cram_priv  = dev;
@@ -1274,9 +1309,10 @@ cs423x_init(const device_t *info)
         if (c & 0x08)
             attenuation += 12.0;
 
-        attenuation = pow(10, attenuation / 10);
+        /* dB of amplitude, kept as a fraction: truncated, 0 to 3 dB would all give 1 */
+        attenuation = pow(10, attenuation / 20);
 
-        cs423x_input_gain_vols_4bits[c] = (int) (attenuation);
+        cs423x_input_gain_vols_4bits[c] = attenuation;
     }
 
     /* CS423x SBPro codec has a nondefeatable lowpass filter */
@@ -1303,6 +1339,7 @@ cs423x_close(void *priv)
 
     sound_source_remove(dev->src_snd);
     sound_source_remove(dev->src_music);
+    sound_line_monitor_remove(dev->line_mon);
 
     free(dev);
 }

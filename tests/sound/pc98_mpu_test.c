@@ -108,6 +108,34 @@ midi_raw_out_byte(uint8_t value)
     if (output_count < sizeof(output))
         output[output_count++] = value;
 }
+/* Transmit immediately to the test sink, without a MIDI wire timer. */
+midi_t *midi_in;
+void
+midi_tx_reset(midi_tx_t *tx)
+{
+    tx->count = tx->head = 0;
+}
+void
+midi_tx_init(midi_tx_t *tx, uint8_t *fifo, unsigned int size, void (*complete)(void *), void *priv)
+{
+    tx->fifo = fifo;
+    tx->size = size;
+    tx->complete = complete;
+    tx->priv = priv;
+    midi_tx_reset(tx);
+}
+void
+midi_stream_write(UNUSED(midi_t *stream), uint8_t value)
+{
+    midi_raw_out_byte(value);
+}
+void
+midi_tx_write(midi_tx_t *tx, uint8_t value)
+{
+    midi_stream_write(&tx->stream, value);
+    if (tx->complete)
+        tx->complete(tx->priv);
+}
 void
 midi_raw_out_rt_byte(uint8_t value)
 {
@@ -153,6 +181,14 @@ out(uint16_t port, uint8_t value)
 int
 main(void)
 {
+    /* The CT2720 uses the shared UART engine without ISA/IMF port aliases. */
+    mpu_t uart = { 0 };
+    mpu401_init(&uart, 0, 0, M_UART | M_PC98, 0);
+    CHECK(!uart.intelligent && !ports[0x330].read && !ports[0x2a20].write);
+    mpu401_write(1, 0x3f, &uart);
+    CHECK(uart.mode == M_UART && mpu401_read(0, &uart) == MSG_MPU_ACK);
+    mpu401_reset(&uart);
+    CHECK(!uart.queue_used && !uart.intelligent);
     for (unsigned choice = 0; choice < 16; choice++) {
         base       = 0xc0d0 + choice * 0x400;
         irq        = (int[]) { 3, 5, 6, 12 }[choice & 3];
@@ -179,27 +215,25 @@ main(void)
         CHECK(active_irqs & (1u << irq));
         CHECK(in(base) == 0x80 && in(base) == 60 && in(base) == 0);
         CHECK(!(active_irqs & (1u << irq)));
-        /* Hardware reset cancels an in-flight command and every timer. */
+        /* Commands execute immediately in the current production engine. */
         out(base + 2, 0xff);
-        CHECK(timer_is_enabled(&mpu->mpu401_reset_callback));
         out(base + 2, 0x3f);
-        CHECK(mpu->state.cmd_pending == 0x40);
+        CHECK(mpu->mode == M_UART);
         /* Model callbacks already queued when the board reset arrives. */
         timer_enable(&mpu->mpu401_eoi_callback);
         timer_enable(&mpu->mpu401_event_callback);
-        CHECK(active_timers == 3);
+        CHECK(active_timers == 2);
         mpu401_pc98_device.reset(mpu);
-        CHECK(!timer_is_enabled(&mpu->mpu401_reset_callback));
         CHECK(!timer_is_enabled(&mpu->mpu401_eoi_callback));
         CHECK(!timer_is_enabled(&mpu->mpu401_event_callback) && !active_timers);
-        CHECK(!mpu->queue_used && !mpu->state.reset && !mpu->state.cmd_pending);
+        CHECK(!mpu->queue_used && !mpu->state.command_byte);
         CHECK(mpu->mode == M_INTELLIGENT && !(active_irqs & (1u << irq)));
-        /* Close while RESET is busy, a command is pending and IRQ is asserted. */
+        /* Close while both timers are active and IRQ is asserted. */
         out(base + 2, 0xff);
         out(base + 2, 0x3f);
         timer_enable(&mpu->mpu401_eoi_callback);
         timer_enable(&mpu->mpu401_event_callback);
-        CHECK(active_timers == 3 && (active_irqs & (1u << irq)));
+        CHECK(active_timers == 2 && (active_irqs & (1u << irq)));
         mpu401_pc98_device.close(mpu);
         CHECK(!input_attached && !ports[base].read && !ports[base + 2].read);
         CHECK(!active_timers && !(active_irqs & (1u << irq)));

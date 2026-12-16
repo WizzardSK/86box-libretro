@@ -21,6 +21,7 @@
 #include <86box/fdd.h>
 #include <86box/fdd_86f.h>
 #include <86box/fdd_d88.h>
+#include <86box/fdd_img.h>
 
 #define D88_TRACKS      164
 #define D88_HEADER_SIZE 0x2b0u
@@ -262,6 +263,24 @@ d88_default_side_flags(const d88_t *dev)
     return flags;
 }
 
+/* Plain D88 has no way to say 1.44 MB: only NP2's extension does, with the
+ * media byte's low nibble or the per-sector rpm byte.  Images made by tools
+ * that write neither (HxC, for example) label 1.44 MB and DMF tracks as plain
+ * 2HD, which would place them at 360 rpm, where 18 or 21 512-byte sectors do
+ * not fit.  Use the raw image loader's capacity table: an unflagged MFM track
+ * holding more sectors than fit at 500 kbps and 360 rpm was recorded at
+ * 300 rpm.  Tracks that fit at 360 rpm, such as 8 x 1024 (1.23 MB) or
+ * 15 x 512 (1.2 MB), keep 360 rpm, as do flagged images. */
+static int
+d88_track_needs_300rpm(const d88_t *dev, const d88_track_t *trk)
+{
+    const d88_sector_t *sec = &trk->sectors[0];
+
+    if ((dev->media & 0x0fu) || sec->rpm || (sec->density & 0x40))
+        return 0;
+    return trk->count > img_max_sectors_per_track(sec->n & 7, IMG_RATE_CLASS_500K_360RPM);
+}
+
 static uint16_t
 d88_flags_for_track(const d88_t *dev, int logical_track)
 {
@@ -282,7 +301,7 @@ d88_flags_for_track(const d88_t *dev, int logical_track)
         flags |= 0x08u;
 
     if ((dev->media & 0xf0u) == D88_MEDIA_2HD) {
-        if (trk->sectors[0].rpm)
+        if (trk->sectors[0].rpm || d88_track_needs_300rpm(dev, trk))
             flags &= ~0x20u; /* 1.44 MB / 300 rpm */
         else
             flags |= 0x20u; /* 1.2/1.23 MB / 360 rpm */
@@ -322,9 +341,9 @@ sector_flags(const d88_sector_t *sec)
         flags |= SECTOR_DELETED_DATA;
 
     switch (sec->status) {
-        case 0xa0: /* ID CRC. D86F's sector helper has one generic CRC-error
-                      flag, so preserve an observable CRC fault rather than
-                      silently treating the damaged sector as clean. */
+        case 0xa0: /* ID CRC */
+            flags |= SECTOR_ID_CRC_ERROR;
+            break;
         case 0xb0: /* Data CRC */
             flags |= SECTOR_CRC_ERROR;
             break;
@@ -344,7 +363,8 @@ sector_flags(const d88_sector_t *sec)
 }
 
 static int
-d88_gap3_for_track(void *priv, int side, const d88_track_t *trk, uint16_t sflags)
+d88_gap3_for_track(void *priv, int side, const d88_track_t *trk, uint16_t sflags,
+                   const uint16_t *raw_len)
 {
     fdd_drive_t *drv = (fdd_drive_t *) priv;
     uint32_t     raw_bytes;
@@ -364,7 +384,7 @@ d88_gap3_for_track(void *priv, int side, const d88_track_t *trk, uint16_t sflags
         /* Matches the byte count emitted by d86f_prepare_sector(), excluding
          * GAP3 itself.  Use actual D88 payload size because it is explicitly
          * allowed to differ from 128<<N. */
-        used += (mfm ? 62u : 44u) + trk->sectors[i].data_size;
+        used += (mfm ? 62u : 44u) + raw_len[i];
     }
 
     if (raw_bytes <= used + (uint32_t) trk->count * 8u)
@@ -383,6 +403,43 @@ d88_gap3_for_track(void *priv, int side, const d88_track_t *trk, uint16_t sflags
     return gap;
 }
 
+/* Some copy-protected tracks hold more sector data than a physical track
+ * can: a long sector whose data field carries the following sectors, which
+ * the dump then lists a second time.  Written end to end they wrap around the
+ * index and wipe the first sectors from the track, so READ ID never sees them.
+ * The largest data fields are cut short until all of them fit, as the TD0
+ * loader does for oversized sectors.  In turbo mode sector reads are served
+ * from the sector list and still return the full data; without it, a cut
+ * sector reads back as its stub and whatever follows it on the track. */
+static void
+d88_raw_lengths(void *priv, int side, const d88_track_t *trk, uint16_t sflags,
+                uint16_t *raw_len)
+{
+    fdd_drive_t *drv = (fdd_drive_t *) priv;
+    uint32_t     raw_bytes;
+    uint32_t     used;
+    uint32_t     per_sector = (sflags & 0x08) ? 62u : 44u;
+
+    for (uint16_t i = 0; i < trk->count; i++)
+        raw_len[i] = trk->sectors[i].data_size;
+
+    raw_bytes = common_get_raw_size(drv, side) >> 4;
+
+    for (;;) {
+        uint16_t big = 0;
+
+        used = ((sflags & 0x08) ? 146u : 73u) + ((uint32_t) trk->count * (per_sector + 8u));
+        for (uint16_t i = 0; i < trk->count; i++) {
+            used += raw_len[i];
+            if (raw_len[i] > raw_len[big])
+                big = i;
+        }
+        if ((used <= raw_bytes) || (raw_len[big] <= 3))
+            return;
+        raw_len[big] = 3;
+    }
+}
+
 static void
 d88_build_side(void *priv, int side)
 {
@@ -393,6 +450,7 @@ d88_build_side(void *priv, int side)
     uint16_t     pos;
     int          gap2;
     int          gap3;
+    uint16_t     raw_len[D88_MAX_SECTORS];
 
     if ((logical < 0) || (logical >= D88_TRACKS))
         return;
@@ -405,13 +463,14 @@ d88_build_side(void *priv, int side)
 
     pos  = d86f_prepare_pretrack(drv, side, 0);
     gap2 = (dev->current_side_flags[side] & 0x08) ? 22 : 11;
-    gap3 = d88_gap3_for_track(drv, side, trk, dev->current_side_flags[side]);
+    d88_raw_lengths(drv, side, trk, dev->current_side_flags[side], raw_len);
+    gap3 = d88_gap3_for_track(drv, side, trk, dev->current_side_flags[side], raw_len);
 
     for (uint16_t i = 0; i < trk->count; i++) {
         d88_sector_t *sec   = &trk->sectors[i];
         uint8_t       id[4] = { sec->c, sec->h, sec->r, sec->n };
         pos                 = d86f_prepare_sector(drv, side, pos, id, sec->data,
-                                                  sec->data_size, gap2, gap3,
+                                                  raw_len[i], gap2, gap3,
                                                   sector_flags(sec));
     }
 
@@ -488,6 +547,23 @@ d88_read_data(void *priv, int side, uint16_t pos)
     if ((sec == NULL) || (pos >= sec->data_size))
         return 0xf6;
     return sec->data[pos];
+}
+
+/* A sector cut short on the raw track (see d88_raw_lengths) has no matching
+ * CRC there, so the image's own status decides. */
+static int
+d88_data_crc_ok(void *priv, int side)
+{
+    fdd_drive_t        *drv = (fdd_drive_t *) priv;
+    const d88_t        *dev = drv->local;
+    const d88_sector_t *sec;
+
+    if ((dev == NULL) || (side < 0) || (side > 1))
+        return -1;
+    sec = dev->current_sector[side];
+    if (sec == NULL)
+        return -1;
+    return (sector_flags(sec) & SECTOR_CRC_ERROR) ? 0 : 1;
 }
 
 static void
@@ -617,6 +693,7 @@ d88_load(void *priv, char *fn)
     drv->d86f_handler.format_track      = d88_format_track;
     drv->d86f_handler.read_data         = d88_read_data;
     drv->d86f_handler.write_data        = d88_write_data;
+    drv->d86f_handler.data_crc_ok       = d88_data_crc_ok;
     drv->d86f_handler.format_conditions = d88_format_conditions;
     drv->d86f_handler.extra_bit_cells   = null_extra_bit_cells;
     drv->d86f_handler.encoded_data      = common_encoded_data;

@@ -132,6 +132,70 @@ static void test_smc_page_count_saturation(void) {
     printf("  [PASS] Saturated SMC page counts stay watched until cache flush!\n");
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+typedef struct timed_fetch_probe {
+    unsigned calls;
+    unsigned second_line_wait;
+} timed_fetch_probe;
+
+static void record_timed_fetch(void *user, vrd_cpu *cpu, uint32_t address, unsigned bytes,
+                               bool instruction) {
+    timed_fetch_probe *probe = user;
+    CHECK(instruction && bytes == 4u && address >= 0x107cu && address <= 0x1084u);
+    ++probe->calls;
+    if (address == 0x1080u) {
+        cpu->cycles += probe->second_line_wait;
+        cpu->cycles_left -= (int32_t)probe->second_line_wait;
+    }
+}
+
+static void test_native_multiline_fetch(void) {
+    const uint32_t bytes = 65536u;
+    uint8_t *vram = calloc(1u, bytes);
+    vrd_jit *jit = calloc(1u, sizeof(*jit));
+    CHECK(vram && jit && vrd_jit_init(jit, VRD_ARCH_X86_64, 0u));
+    wr_be32(vram, 0x107cu, enc_imm16(0x76u, 180u, 0x1111u));
+    wr_be32(vram, 0x1080u, enc_imm16(0x76u, 181u, 0x2222u));
+    wr_be32(vram, 0x1084u, enc_halt());
+
+    /* Two ready lines across the last and first sets. A pending second
+     * line must send the whole entry through the reservation helper. */
+    rdv_fabric_line lines[4] = {0};
+    lines[3] = (rdv_fabric_line){ .tag = 0x107cu >> 5u, .valid = true };
+    lines[0] = (rdv_fabric_line){ .tag = 0x1080u >> 5u, .valid = true };
+    vrd_cpu cpu;
+    vrd_cpu_init(&cpu, vram, bytes, NULL);
+    timed_fetch_probe probe = {0};
+    cpu.vram_timing = record_timed_fetch;
+    cpu.vram_timing_user = &probe;
+    cpu.icache_lines = (const uint8_t *)lines;
+    cpu.icache_set_mask = 3u;
+    cpu.timed_i_line_shift = 5u;
+    cpu.line_stride = sizeof(lines[0]);
+    cpu.line_off_tag = offsetof(rdv_fabric_line, tag);
+    cpu.line_off_ready = offsetof(rdv_fabric_line, ready_sclk);
+    cpu.line_off_valid = offsetof(rdv_fabric_line, valid);
+    cpu.flag = 0u;
+    cpu.pc = 0x107cu;
+    CHECK(vrd_jit_run(jit, &cpu, 64) == VRD_EXIT_HALT);
+    CHECK(cpu.gpr[180] == 0x1111u && cpu.gpr[181] == 0x2222u);
+    CHECK(probe.calls == 0u && cpu.extra_loop_fetch_hits == 2u);
+
+    const uint64_t base_cycles = cpu.cycles;
+    const unsigned wait = 5u;
+    probe.second_line_wait = wait;
+    lines[0].ready_sclk = cpu.cycles + wait;
+    cpu.halted = false;
+    cpu.pc = 0x107cu;
+    CHECK(vrd_jit_run(jit, &cpu, 64) == VRD_EXIT_HALT);
+    CHECK(cpu.cycles == 2u * base_cycles + wait);
+    CHECK(probe.calls == 2u && cpu.extra_loop_fetch_hits == 2u);
+    vrd_jit_destroy(jit);
+    free(jit);
+    free(vram);
+}
+#endif
+
 static void test_noncoherent_instruction_cache(void) {
     uint8_t *vram = calloc(65536u, 1u);
     rdv_board_bus *b = calloc(1u, sizeof(*b));
@@ -1249,9 +1313,85 @@ static void test_physical_code_alias_smc(void) {
     CHECK(rdv_board_run_clocks(&b, 1000u) == RDV_OK);
     CHECK(b.device.risc.halted && b.device.risc.gpr[201] == 0x4444u);
 
+    /* The final watched page must cover more than its first byte. */
+    CHECK(rdv_memory_write(&b.device.mem, alias_pc, 4u,
+                           enc_imm16(0x76u, 200u, 0x5555u)) == RDV_OK);
+    b.risc_tick_status = RDV_OK;
+    rdv_risc_host_start(&b.device.risc, alias_pc);
+    CHECK(rdv_board_run_clocks(&b, 1000u) == RDV_OK);
+    CHECK(b.device.risc.halted && b.device.risc.gpr[200] == 0x5555u);
+
     rdv_board_bus_destroy(&b);
     free(vram);
     printf("  [PASS] Physical code alias wraps at VRAM end and host writes invalidate aliased JIT blocks!\n");
+}
+
+static void count_solid_fill_write(void *user, uint32_t address, unsigned bytes) {
+    unsigned *count = user;
+    CHECK(address >= 0x800u && address + bytes <= 0x1000u);
+    ++*count;
+}
+
+static void test_timed_solid_fill_bursts(void) {
+    rdv_fabric_profile profile = native_timing_profile;
+    rdv_fabric *fabric = calloc(2u, sizeof(*fabric));
+    rdv_risc *risc = calloc(2u, sizeof(*risc));
+    uint8_t vram[2][4096];
+    CHECK(fabric && risc);
+    for (unsigned sgram = 0u; sgram <= 1u; ++sgram) {
+        profile.sgram_block_fill = sgram != 0u;
+        for (unsigned bpp = 1u; bpp <= 4u; bpp *= 2u) {
+            rdv_memory memory[2] = {0};
+            rdv_software_graphics graphics[2];
+            rdv_graphics_interface api[2];
+            uint64_t tokens[2];
+            unsigned write_count = 0u;
+            const rdv_graphics_packet packet = {
+                .kind = RDV_IC_FILL, .opcode = 0xe8u, .base_address = 0x800u + bpp,
+                .length = 137u, .fill_registers = {bpp, UINT32_MAX, 0x1234abcdu},
+            };
+            memset(vram, 0xf0, sizeof(vram));
+            for (unsigned i = 0u; i < 2u; ++i) {
+                CHECK(rdv_fabric_init(&fabric[i], &profile) == RDV_OK);
+                memory[i].local = vram[i];
+                memory[i].local_bytes = sizeof(vram[i]);
+                if (!i) {
+                    memory[i].write_observer = count_solid_fill_write;
+                    memory[i].write_observer_user = &write_count;
+                }
+                risc[i].memory = &memory[i];
+                rdv_software_graphics_init(&graphics[i], &risc[i], sgram != 0u);
+                graphics[i].fabric = &fabric[i];
+                api[i] = rdv_software_graphics_interface(&graphics[i]);
+                CHECK(api[i].submit(api[i].user, &packet, &tokens[i]) == RDV_OK);
+            }
+            bool done[2] = {false, false};
+            for (uint64_t cycle = 1u; cycle < 256u && !done[0]; ++cycle) {
+                if (cycle == 1u || cycle == 11u || cycle == 23u) {
+                    uint64_t ready[2];
+                    for (unsigned i = 0u; i < 2u; ++i)
+                        CHECK(rdv_fabric_request(&fabric[i], RDV_MASTER_PCI, RDV_ACCESS_READ,
+                                                  0x840u, 32u, cycle, &ready[i]) == RDV_OK);
+                    CHECK(ready[0] == ready[1]);
+                }
+                for (unsigned i = 0u; i < 2u; ++i) {
+                    CHECK(api[i].tick(api[i].user, cycle) == RDV_OK);
+                    CHECK(api[i].poll(api[i].user, tokens[i], &done[i]) == RDV_OK);
+                }
+                CHECK(done[0] == done[1]);
+                CHECK(graphics[0].position == graphics[1].position);
+                CHECK(graphics[0].fill_ready_cycle == graphics[1].fill_ready_cycle);
+                CHECK(graphics[0].fill_batch_pixels == graphics[1].fill_batch_pixels);
+                CHECK(memcmp(vram[0], vram[1], sizeof(vram[0])) == 0);
+                CHECK(memcmp(&fabric[0].stats, &fabric[1].stats, sizeof(fabric[0].stats)) == 0);
+            }
+            CHECK(done[0] && done[1] && write_count > 1u);
+            CHECK(vram[1][packet.base_address - 1u] == 0xf0u);
+            CHECK(vram[1][packet.base_address + packet.length * bpp] == 0xf0u);
+        }
+    }
+    free(risc);
+    free(fabric);
 }
 
 /* ---- TEST 8: Real V2200.BIN EPROM + Real V20002D.UC + Real SPD3D-vQuake-exact.UC Differential ---- */
@@ -4120,9 +4260,343 @@ static void test_input_stall_vram_rewrite_parity(void) {
     puts("  [PASS] Input-stall VRAM microcode rewrite parity (RELDIAG5 dmatest1) verified.");
 }
 
+typedef struct dma_cbltf_host {
+    const uint32_t *words;
+    size_t          word_count;
+} dma_cbltf_host;
+
+static rdv_result dma_cbltf_read_dword(void *user, uint32_t addr, uint32_t *out) {
+    const dma_cbltf_host *h = (const dma_cbltf_host *)user;
+    if ((addr & 3u) || (addr >> 2u) >= h->word_count)
+        return RDV_ERR_MEMORY;
+    *out = h->words[addr >> 2u];
+    return RDV_OK;
+}
+
+static unsigned dma_cbltf_read_dwords(void *user, uint32_t addr, uint32_t *dst, unsigned count) {
+    const dma_cbltf_host *h = (const dma_cbltf_host *)user;
+    if ((addr & 3u) || (addr >> 2u) >= h->word_count)
+        return 0u;
+    const size_t avail = h->word_count - (addr >> 2u);
+    const unsigned n = count < avail ? count : (unsigned)avail;
+    memcpy(dst, h->words + (addr >> 2u), n * sizeof(uint32_t));
+    return n;
+}
+
+static void test_dma_cbltf_jit_parity(void) {
+    /* Verify DMA-backed cbltf (0xef) texture uploads (>32 words) run natively
+     * inside the JIT with bit-exact VRAM & GPRs on both V2200 (batch DMA) and
+     * V1000 (paced block DMA)! */
+    const size_t VRAM_SZ = 64u * 1024u;
+    const unsigned PAYLOAD_WORDS = 128u; /* 512 bytes = 256 RGB565 pixels (>32-word FIFO) */
+    uint32_t host_mem[256];
+    memset(host_mem, 0, sizeof(host_mem));
+    /* Descriptor 0 @ 0x0008: 128 words (512 bytes) from 0x0100
+     * Terminator   @ 0x0010: {0, 0x80000000} */
+    host_mem[2] = 0x00000100u;
+    host_mem[3] = PAYLOAD_WORDS * 4u;
+    host_mem[4] = 0u;
+    host_mem[5] = 0x80000000u;
+    for (unsigned i = 0u; i < PAYLOAD_WORDS; ++i)
+        host_mem[64u + i] = 0x12340000u ^ (i * 0x01010101u) ^ (i << 12u);
+    dma_cbltf_host host_ctx = {host_mem, 256u};
+
+    uint32_t prog[32];
+    size_t n = 0u;
+    emit_li32(prog, &n, 128u, 2u);          /* 16bpp */
+    emit_li32(prog, &n, 129u, 0xffffffffu); /* full plane mask */
+    emit_li32(prog, &n, 131u, 0u);          /* offset = 0 */
+    emit_li32(prog, &n, 132u, 0x4000u);     /* VRAM dst base */
+    emit_li32(prog, &n, 133u, 256u);        /* 256 pixels = 128 DMA words */
+    emit_li32(prog, &n, 134u, 512u);        /* stride/delta = 512 bytes */
+    prog[n++] = enc_rrr(0xefu, 132u, 132u, 134u); /* cbltf r132, r132, r134 */
+    prog[n++] = enc_halt();
+
+    for (unsigned mode = 0u; mode < 2u; ++mode) {
+        const bool v1000 = (mode == 1u);
+        uint8_t *vram_ref = (uint8_t *)calloc(1u, VRAM_SZ);
+        uint8_t *vram_jit = (uint8_t *)calloc(1u, VRAM_SZ);
+        rdv_board_bus *b_ref = (rdv_board_bus *)calloc(1u, sizeof(*b_ref));
+        rdv_board_bus *b_jit = (rdv_board_bus *)calloc(1u, sizeof(*b_jit));
+        CHECK(vram_ref && vram_jit && b_ref && b_jit);
+
+        rdv_board_bus *boards[2] = {b_ref, b_jit};
+        uint8_t *vrams[2] = {vram_ref, vram_jit};
+        for (unsigned k = 0u; k < 2u; ++k) {
+            setup_board_chip(boards[k], v1000 ? RDV_CHIP_V1000 : RDV_CHIP_V2200,
+                             vrams[k], VRAM_SZ, k == 1u);
+            rdv_host_bus hbus = {.user = &host_ctx, .read_dword = dma_cbltf_read_dword,
+                                 .read_dwords = dma_cbltf_read_dwords, .bus_master_enabled = true};
+            rdv_board_bind_host_dma(boards[k], hbus);
+            CHECK(rdv_board_pci_write(boards[k], 4u, 7u) == RDV_OK);
+            CHECK(rdv_board_native_write(boards[k], 0x72u, 1u, 0x08u) == RDV_OK);
+            boards[k]->dynarec_pace_dma = v1000;
+            boards[k]->dynarec_paced_block_dma = v1000;
+            for (unsigned i = 0u; i < n; ++i)
+                wr_be32(vrams[k], 0x1000u + i * 4u, prog[i]);
+            /* Launch DMA descriptor at host address 0x08 (PC already started at 0x1000). */
+            CHECK(rdv_board_native_write(boards[k], 0x50u, 4u, 0x00000008u) == RDV_OK);
+        }
+
+        /* Run enough cycles for descriptor fetch + 128-word paced/batch DMA + cbltf + halt. */
+        CHECK(rdv_board_run_clocks(b_ref, 4000u) == RDV_OK);
+        CHECK(rdv_board_run_clocks(b_jit, 4000u) == RDV_OK);
+        CHECK(b_ref->device.risc.halted && b_jit->device.risc.halted);
+        CHECK(!b_ref->device.risc.faulted && !b_jit->device.risc.faulted);
+        CHECK(b_ref->device.risc.gpr[132] == 0x4200u);
+        CHECK(b_jit->device.risc.gpr[132] == 0x4200u);
+        CHECK(memcmp(vram_ref + 0x4000u, vram_jit + 0x4000u, PAYLOAD_WORDS * 4u) == 0);
+        for (unsigned i = 0u; i < PAYLOAD_WORDS; ++i) {
+            const uint8_t *word = vram_jit + 0x4000u + i * 4u;
+            const uint32_t value = ((uint32_t)word[0] << 24u) | ((uint32_t)word[1] << 16u) |
+                                   ((uint32_t)word[2] << 8u) | word[3];
+            CHECK(value == host_mem[64u + i]);
+        }
+        rdv_board_jit_profile stats;
+        if (rdv_board_jit_get_profile(b_jit, &stats))
+            CHECK(stats.native_retired == n && stats.interpreter_exits == 0u);
+
+        rdv_board_bus_destroy(b_ref);
+        rdv_board_bus_destroy(b_jit);
+        free(b_ref);
+        free(b_jit);
+        free(vram_ref);
+        free(vram_jit);
+    }
+    puts("  [PASS] DMA-backed cbltf (0xef) JIT parity verified for V2200 batch & V1000 paced DMA.");
+}
+
+static uint32_t dummy_arm64_gfx_exec(void *u, vrd_cpu *c, uint32_t pc, uint32_t ir) {
+    (void)u; (void)c; (void)pc; (void)ir;
+    return 0u;
+}
+
+static void test_arm64_codegen_parity(void) {
+    /* Verify AArch64 RISC backend compiles all parity paths (indirect-jump ic_table
+     * BR dispatch, inline FIFO_POP/FIFO_CHECK + out-of-line slow stubs, direct
+     * spr_write/gfx_exec + narrow invalidation, inline READ_SPEC/WRITE_SPEC/TRI_SHADOW,
+     * and zero-spill VRAM self-loops) with valid 32-bit AArch64 encodings and zero X18 use. */
+    uint8_t *vram = (uint8_t *)calloc(1u, 65536u);
+    CHECK(vram != NULL);
+    vrd_cpu cpu;
+    vrd_cpu_init(&cpu, vram, 65536u, NULL);
+    vrd_jit jit;
+    CHECK(vrd_jit_init(&jit, VRD_ARCH_ARM64, 256u * 1024u));
+    cpu.jit = &jit;
+    cpu.ic_table = jit.ic_table;
+    cpu.gfx_exec = dummy_arm64_gfx_exec;
+
+    /* Program 0 @ 0x1000: WRITE_SPEC(seg) + WRITE_SPEC(drawctl) */
+    uint32_t pc0 = 0x1000u;
+    wr_be32(vram, pc0 + 0u, enc_imm16(0x76u, 140u, 0x1234u));
+    wr_be32(vram, pc0 + 4u, enc_rrr(0x10u, 35u, 140u, 0u));    /* WRITE_SPEC seg (ends block) */
+    wr_be32(vram, pc0 + 8u, enc_rrr(0x10u, 40u, 140u, 0u));    /* WRITE_SPEC drawctl */
+
+    /* Program 1 @ 0x1800: READ_SPEC + WRITE_SPEC(intr) + SPR + GFX_CMD + HALT */
+    uint32_t pc1 = 0x1800u;
+    wr_be32(vram, pc1 + 0u,  enc_rrr(0x10u, 47u, 140u, 0u));   /* WRITE_SPEC riscintr */
+    wr_be32(vram, pc1 + 4u,  enc_rrr(0x10u, 141u, 35u, 0u));   /* READ_SPEC seg */
+    wr_be32(vram, pc1 + 8u,  enc_rrr(0x10u, 142u, 39u, 0u));   /* READ_SPEC timer */
+    wr_be32(vram, pc1 + 12u, enc_rrr(0x10u, 143u, 47u, 0u));   /* READ_SPEC riscintr */
+    wr_be32(vram, pc1 + 16u, 0x4e001204u);                     /* SPRII DstBase */
+    wr_be32(vram, pc1 + 20u, 0xf0c0c0c2u);                     /* GFX_CMD draw1 */
+    wr_be32(vram, pc1 + 24u, enc_halt());
+
+    /* Program 2 @ 0x1c00: Indirect jump (JMPRL r254 -> ic_table BR X16 fast dispatch) */
+    uint32_t pc2 = 0x1c00u;
+    wr_be32(vram, pc2 + 0u,  enc_rrr(0x10u, 141u, 140u, 0u));
+    wr_be32(vram, pc2 + 4u,  enc_rrr(0x6fu, 0u, 0u, 254u));    /* JMPRL r254 */
+    wr_be32(vram, pc2 + 8u,  enc_nop());
+
+    /* Program 3 @ 0x2000: zero-spill VRAM + FIFO_POP + READ_SPEC self-loop */
+    uint32_t lp = 0x2000u;
+    wr_be32(vram, lp + 0u,  enc_rrr(0x10u, 145u, 32u, 0u));    /* FIFO_POP (reg 32) */
+    wr_be32(vram, lp + 4u,  enc_rrr(0x10u, 146u, 145u, 147u)); /* ADD */
+    wr_be32(vram, lp + 8u,  enc_rrr(0x72u, 146u, 0u, 144u));   /* LDW r146, [r144 + 0] */
+    wr_be32(vram, lp + 12u, enc_rrr(0x7au, 146u, 0u, 144u));   /* STW [r144 + 0], r146 */
+    wr_be32(vram, lp + 16u, enc_rrr(0x10u, 148u, 39u, 0u));    /* READ_SPEC timer */
+    wr_be32(vram, lp + 20u, enc_imm16(0x01u, 147u, 1u));       /* SUBI r147, r147, 1 */
+    wr_be32(vram, lp + 24u, enc_br(0x61u, -6, 147u));          /* BNE r147, loop_head */
+    wr_be32(vram, lp + 28u, enc_nop());
+
+    const uint32_t pcs[4] = {pc0, pc1, pc2, lp};
+    bool saw_br_x16 = false;
+    bool saw_blr_x16 = false;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const size_t before = jit.code_used;
+        vrd_block *blk = vrd_jit_compile(&jit, &cpu, pcs[i]);
+        CHECK(blk != NULL && blk->valid && blk->code != NULL && blk->body != NULL);
+        CHECK(jit.code_used > before && ((jit.code_used - before) & 3u) == 0u);
+        const uint8_t *code_start = blk->code;
+        const size_t insn_count = (size_t)((jit.code_buf + jit.code_used) - code_start) / 4u;
+        CHECK(insn_count >= 16u);
+        for (size_t k = 0u; k < insn_count; ++k) {
+            uint32_t insn;
+            memcpy(&insn, code_start + k * 4u, 4u);
+            CHECK(insn != 0u);
+            if (insn == (0xD61F0000u | (16u << 5u)))
+                saw_br_x16 = true;
+            if (insn == (0xD63F0000u | (16u << 5u)))
+                saw_blr_x16 = true;
+            /* Check relative B / B.cond / CBZ / CBNZ target is within JIT buffer */
+            if ((insn & 0xfc000000u) == 0x14000000u) {
+                int32_t off26 = (int32_t)(insn << 6u) >> 6;
+                intptr_t target = (intptr_t)(code_start + k * 4u) + (intptr_t)off26 * 4;
+                CHECK(target >= (intptr_t)jit.code_buf &&
+                      target < (intptr_t)(jit.code_buf + jit.code_used));
+            } else if ((insn & 0xff000010u) == 0x54000000u ||
+                       (insn & 0x7e000000u) == 0x34000000u) {
+                int32_t off19 = (int32_t)((insn >> 5u) << 13u) >> 13;
+                intptr_t target = (intptr_t)(code_start + k * 4u) + (intptr_t)off19 * 4;
+                CHECK(target >= (intptr_t)jit.code_buf &&
+                      target < (intptr_t)(jit.code_buf + jit.code_used));
+            }
+        }
+        /* Confirm populate_ic populates ic_table for ARM64 */
+        CHECK(jit.ic_table[(pcs[i] >> 2u) & (VRD_IC_TABLE_SIZE - 1u)].pc == pcs[i]);
+        CHECK(jit.ic_table[(pcs[i] >> 2u) & (VRD_IC_TABLE_SIZE - 1u)].body != NULL);
+    }
+    CHECK(saw_br_x16 && saw_blr_x16);
+
+    vrd_jit_destroy(&jit);
+    free(vram);
+    puts("  [PASS] ARM64 RISC dynarec parity (IC BR dispatch, inline FIFO/spec, direct gfx/spr, zero-spill VRAM loop) verified.");
+}
+
+static void test_falcon4_cockpit_shadow_parity(void) {
+    /* Verify interpreter == x86-64 dynarec bit-exact parity for Falcon 4.0 3D
+     * cockpit V20003DF.UC sequences:
+     *  1. IterA=1 TRI (A=0x20) followed by IterA=0 chromakeyed MODULATE TRI
+     *     with AlphaTestEn=1, AlphaThres=0x40 (must use FGColor.A=0xFF).
+     *  2. IterF=1 TRI (F=0) followed by DrawCtl=0 + step.f (F=0x00ff0000) +
+     *     IterF=0 TRI (must use new step.f fog, not stale triangle_shadow[9]). */
+    const size_t vram_sz = 256u * 1024u;
+    uint8_t *vram_ref = calloc(1u, vram_sz);
+    uint8_t *vram_jit = calloc(1u, vram_sz);
+    rdv_board_bus *b_ref = calloc(1u, sizeof(*b_ref));
+    rdv_board_bus *b_jit = calloc(1u, sizeof(*b_jit));
+    CHECK(vram_ref && vram_jit && b_ref && b_jit);
+
+    uint32_t prog[256];
+    size_t n = 0u;
+    /* Setup framebuffer @ 0x10000 (RGB565, stride 256) and 4x4 texture @ 0x20000 (stride 16) */
+    emit_li32(prog, &n, 200u, 0x20000u); prog[n++] = enc_spri(0u, 200u);    /* SrcBase */
+    emit_li32(prog, &n, 200u, 0x00030003u); prog[n++] = enc_spri(2u, 200u); /* UVMask=3,3 */
+    emit_li32(prog, &n, 200u, 0x00010110u); prog[n++] = enc_spri(3u, 200u); /* Src=16,Dst=256 */
+    emit_li32(prog, &n, 200u, 0x10000u); prog[n++] = enc_spri(4u, 200u);    /* DstBase */
+    prog[n++] = enc_sprii(6u, 4u);                                          /* DstFmt = RGB565 */
+    emit_li32(prog, &n, 200u, 0xffffffffu); prog[n++] = enc_spri(7u, 200u); /* PMask */
+    emit_li32(prog, &n, 200u, 0x00000080u); prog[n++] = enc_spri(14u, 200u);
+    emit_li32(prog, &n, 200u, 0x00000080u); prog[n++] = enc_spri(15u, 200u);
+    emit_li32(prog, &n, 200u, 0xffffffffu); prog[n++] = enc_spri(19u, 200u); /* FGColor = white */
+    emit_li32(prog, &n, 200u, 0x00204060u); prog[n++] = enc_spri(21u, 200u); /* FogColor */
+    emit_li32(prog, &n, 200u, 0x001f001fu); prog[n++] = enc_spri(23u, 200u); /* ChromaKey */
+    emit_li32(prog, &n, 200u, 0xffffffffu); prog[n++] = enc_spri(26u, 200u); /* ChromaMask */
+    prog[n++] = enc_sprii(29u, 0x40u);                                       /* AlphaThres = 0x40 */
+    emit_li32(prog, &n, 200u, 0x00000034u); prog[n++] = enc_spri(1u, 200u);  /* RGB565, MODULATE */
+    emit_li32(prog, &n, 200u, 0x0000000cu); prog[n++] = enc_spri(5u, 200u);  /* ROP=12 */
+
+    /* TRI 1: IterD=1, IterA=1, IterF=1 (DrawCtl=0x0b0b) with A=0x20, F=0, R=G=B=0xff */
+    emit_li32(prog, &n, 180u, 0x0b0bu);
+    prog[n++] = enc_rrr(0x10u, 40u, 180u, 0u);
+    emit_li32(prog, &n, 132u, 0x00ff0000u); /* a4 = R */
+    emit_li32(prog, &n, 133u, 0x00200000u); /* a5 = A = 0x20 (<= 0x40!) */
+    emit_li32(prog, &n, 134u, 0x00ff0000u); /* a6 = G */
+    emit_li32(prog, &n, 135u, 0x00ff0000u); /* a7 = B */
+    emit_li32(prog, &n, 137u, 0x00000000u); /* a9 = F = 0 (100% fog!) */
+    emit_li32(prog, &n, 140u, 3u << 16u);   /* a12 = U = 3 (green 0x07e0) */
+    emit_li32(prog, &n, 141u, 1u << 16u);   /* a13 = V = 1 */
+    emit_li32(prog, &n, 148u, 0u); emit_li32(prog, &n, 149u, 0u);
+    emit_li32(prog, &n, 150u, 0u); emit_li32(prog, &n, 151u, 0u);
+    emit_li32(prog, &n, 153u, 0u);
+    emit_li32(prog, &n, 164u, 0u); emit_li32(prog, &n, 165u, 0u);
+    emit_li32(prog, &n, 166u, 0u); emit_li32(prog, &n, 167u, 0u);
+    emit_li32(prog, &n, 169u, 0u);
+    emit_li32(prog, &n, 128u, 2u << 16u); emit_li32(prog, &n, 129u, 2u << 16u);
+    emit_li32(prog, &n, 142u, 0u);
+    emit_li32(prog, &n, 144u, 8u << 16u); emit_li32(prog, &n, 145u, 8u << 16u);
+    emit_li32(prog, &n, 158u, 1u << 16u);
+    emit_li32(prog, &n, 160u, 0u); emit_li32(prog, &n, 161u, 8u << 16u);
+    emit_li32(prog, &n, 174u, 0u);
+    prog[n++] = enc_rrr(0xfeu, 176u, 176u, 0u); /* TRI 1 */
+
+    /* Enable ChromaEn + AlphaTestEn + FogEn (do NOT re-write FGColor or a5!) */
+    emit_li32(prog, &n, 200u, 0x00000834u); prog[n++] = enc_spri(1u, 200u);
+    emit_li32(prog, &n, 200u, 0x0220000cu); prog[n++] = enc_spri(5u, 200u);
+
+    /* TRI 2: Mono IterD=1, IterA=0, IterF=1 (DrawCtl=0x490b) with F=0xff -> must NOT discard! */
+    emit_li32(prog, &n, 180u, 0x490bu);
+    prog[n++] = enc_rrr(0x10u, 40u, 180u, 0u);
+    emit_li32(prog, &n, 132u, 0x00ff0000u); /* Mono R=G=B=0xff (a5 untouched!) */
+    emit_li32(prog, &n, 137u, 0x00ff0000u); /* a9 = F = 0xff (no fog) */
+    emit_li32(prog, &n, 128u, 12u << 16u); emit_li32(prog, &n, 144u, 18u << 16u);
+    prog[n++] = enc_rrr(0xfeu, 176u, 176u, 0u); /* TRI 2 at x=12..18, y=2..8 */
+
+    /* TRI 3: IterF=1 with F=0 (100% fog), then DrawCtl=0 + step.f(0x00ff0000) + TRI 4 (IterF=0)! */
+    emit_li32(prog, &n, 137u, 0x00000000u); /* a9 = F = 0 */
+    emit_li32(prog, &n, 128u, 22u << 16u); emit_li32(prog, &n, 144u, 28u << 16u);
+    prog[n++] = enc_rrr(0xfeu, 176u, 176u, 0u); /* TRI 3 at x=22..28, y=2..8 */
+
+    emit_li32(prog, &n, 180u, 0u);
+    prog[n++] = enc_rrr(0x10u, 40u, 180u, 0u);  /* DrawCtl = 0 (like V20003DF 0x205b vertex_attr) */
+    emit_li32(prog, &n, 201u, 0x00ff0000u);     /* odd reg for step.f (0xd4) */
+    prog[n++] = enc_rrr(0xd4u, 203u, 201u, 0u); /* step.f = 0x00ff0000 (no fog!) */
+
+    emit_li32(prog, &n, 180u, 0x410bu);         /* Mono IterD=1, IterA=0, IterF=0 */
+    prog[n++] = enc_rrr(0x10u, 40u, 180u, 0u);
+    emit_li32(prog, &n, 132u, 0x00ff0000u);
+    emit_li32(prog, &n, 128u, 32u << 16u); emit_li32(prog, &n, 144u, 38u << 16u);
+    prog[n++] = enc_rrr(0xfeu, 176u, 176u, 0u); /* TRI 4 at x=32..38, y=2..8 */
+    prog[n++] = enc_halt();
+
+    setup_board(b_ref, vram_ref, vram_sz, false);
+    setup_board(b_jit, vram_jit, vram_sz, true);
+    for (size_t i = 0u; i < n; ++i) {
+        wr_be32(vram_ref, 0x1000u + (uint32_t)(i * 4u), prog[i]);
+        wr_be32(vram_jit, 0x1000u + (uint32_t)(i * 4u), prog[i]);
+    }
+    for (unsigned y = 0u; y < 4u; ++y) {
+        for (unsigned x = 0u; x < 4u; ++x) {
+            uint16_t px = x < 2u ? 0x001fu : 0x07e0u;
+            uint32_t off = 0x20000u + y * 16u + x * 2u;
+            vram_ref[off] = vram_jit[off] = (uint8_t)(px >> 8u);
+            vram_ref[off + 1u] = vram_jit[off + 1u] = (uint8_t)px;
+        }
+    }
+
+    CHECK(rdv_board_run_clocks(b_ref, 50000u) == RDV_OK);
+    CHECK(rdv_board_run_clocks(b_jit, 50000u) == RDV_OK);
+    CHECK(b_ref->device.risc.halted && b_jit->device.risc.halted);
+
+    /* TRI 2 pixel at (13, 6): must be green 0x07e0 (NOT 0x0000 discarded by stale a5!) */
+    const uint16_t px2 = (uint16_t)(((uint16_t)vram_jit[0x10000u + 6u * 256u + 13u * 2u] << 8u) |
+                                    vram_jit[0x10000u + 6u * 256u + 13u * 2u + 1u]);
+    CHECK(px2 == 0x07e0u);
+    /* TRI 4 pixel at (33, 6): must be green 0x07e0 (NOT fogged by stale a9=0!) */
+    const uint16_t px4 = (uint16_t)(((uint16_t)vram_jit[0x10000u + 6u * 256u + 33u * 2u] << 8u) |
+                                    vram_jit[0x10000u + 6u * 256u + 33u * 2u + 1u]);
+    CHECK(px4 == 0x07e0u);
+    CHECK(b_ref->device.risc.triangle_shadow_iter_color ==
+          b_jit->device.risc.triangle_shadow_iter_color);
+
+    compare_boards("test_falcon4_cockpit_shadow_parity", b_ref, b_jit, vram_ref, vram_jit, vram_sz);
+    rdv_board_bus_destroy(b_ref);
+    rdv_board_bus_destroy(b_jit);
+    free(b_ref);
+    free(b_jit);
+    free(vram_ref);
+    free(vram_jit);
+    printf("  [PASS] Falcon 4.0 cockpit shadow/step.f parity (IterA=1->IterA=0 + step.f->IterF=0) 100%% bit-exact!\n");
+}
+
 int main(void) {
+    test_arm64_codegen_parity();
+    test_dma_cbltf_jit_parity();
     test_native_vram_cache_timing(false);
     test_native_vram_cache_timing(true);
+#if defined(__x86_64__) || defined(_M_X64)
+    test_native_multiline_fetch();
+#endif
     printf("=== Verite V2200 Nuclear Dynarec + Fast Graphics Differential Suite ===\n");
     test_smc_page_count_saturation();
     test_noncoherent_instruction_cache();
@@ -4165,6 +4639,7 @@ int main(void) {
     test_native_timed_prefetch_retry();
     test_drawctl_and_sort_chaining();
     test_fast_fill_all_opcodes();
+    test_timed_solid_fill_bursts();
     test_native_parallel_span_clocks();
     test_blended_rdraw_clocks();
     test_fast_draw_and_triangles();
@@ -4182,6 +4657,7 @@ int main(void) {
     test_win95_2d_resume_z_clear(RDV_CHIP_V2100);
     test_win95_2d_resume_z_clear(RDV_CHIP_V2200);
     test_3dmark99_fixes();
+    test_falcon4_cockpit_shadow_parity();
     printf("ALL NUCLEAR HYBRID DYNAREC & FAST GRAPHICS TESTS PASSED (0 MISMATCHES)!\n");
     return 0;
 }

@@ -19,6 +19,7 @@ add_library(snd OBJECT
     sound.c
     snd_backend.c
     snd_source.c
+    fm_radio.c
     snd_opl.c
     snd_opl2_nuked.c
     snd_opl3_nuked.c
@@ -63,6 +64,7 @@ add_library(snd OBJECT
     snd_sb_dsp.c
     snd_emu8k.c
     snd_emu8008.c
+    snd_mindset.c
     snd_mmb.c
     snd_mozart.c
     snd_mpu401.c
@@ -86,10 +88,18 @@ add_library(snd OBJECT
     snd_ymz263b.c
     snd_optimc.c
     snd_opl_esfm.c
+    snd_worker.c
     snd_pc98_opn.cpp
     snd_pc98_26k.c
     snd_pc98_86.c
+    snd_pc98_118.c
+    snd_pc98_pcm.c
     snd_pc98_spb.c
+    snd_pc98_14.c
+    snd_pc98_wsn.c
+    tms3631/tms3631.c
+    tms3631/tms3631_tone.c
+    tms3631/tms3631_stereo.c
     snd_ps1_midi.c
     snd_sensation.c
     snd_ymf701.c
@@ -99,6 +109,8 @@ add_library(snd OBJECT
     snd_pc98_opn.cpp
     snd_pc98_26k.c
     snd_pc98_86.c
+    snd_pc98_118.c
+    snd_pc98_pcm.c
     snd_pc98_spb.c
 )
 
@@ -111,40 +123,12 @@ set_source_files_properties(
 )
 
 
-# Sound backends: every backend that is available on the platform is built,
-# and the one to use is selected in the Preferences dialog.
-set(SND_BACKEND_FOUND OFF)
-
 if(LIBRETRO)
     # The libretro core's own backend mixes the sources for retro_run
     # (src/libretro/lr_sound.c)
     target_compile_definitions(snd PRIVATE SND_BACKEND_LIBRETRO)
 else()
-if(AUDIO4)
-    target_sources(snd PRIVATE snd_backend_audio4.c)
-    target_compile_definitions(snd PRIVATE SND_BACKEND_AUDIO4)
-    set(SND_BACKEND_FOUND ON)
-endif()
-
-if(SNDIO)
-    target_sources(snd PRIVATE snd_backend_sndio.c)
-    target_compile_definitions(snd PRIVATE SND_BACKEND_SNDIO)
-    set(SND_BACKEND_FOUND ON)
-    find_package(PkgConfig REQUIRED)
-
-    pkg_check_modules(SNDIO IMPORTED_TARGET sndio)
-    if(SNDIO_FOUND)
-        target_link_libraries(86Box PkgConfig::SNDIO)
-    else()
-        find_path(SNDIO_INCLUDE_DIR NAMES "sndio.h")
-        find_library(SNDIO_LIBRARY sndio)
-
-        target_link_libraries(86Box ${SNDIO_LIBRARY})
-    endif()
-
-    include_directories(${SNDIO_INCLUDE_DIRS})
-endif()
-
+# Sound output and input go through OpenAL.
 if(VCPKG_TOOLCHAIN)
     find_package(OpenAL CONFIG REQUIRED)
 elseif(MINGW)
@@ -170,41 +154,6 @@ endif()
 include_directories(${OPENAL_INCLUDE_DIR})
 
 target_sources(snd PRIVATE snd_backend_openal.c)
-target_compile_definitions(snd PRIVATE SND_BACKEND_OPENAL)
-set(SND_BACKEND_FOUND ON)
-
-if(WIN32)
-    option(FAUDIO "Use FAudio instead of XAudio2" OFF)
-else()
-    # FAudio, a reimplementation of XAudio2, is offered wherever it is installed.
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(FAUDIO_PROBE QUIET FAudio)
-    option(FAUDIO "Use FAudio as the XAudio2 backend" ${FAUDIO_PROBE_FOUND})
-endif()
-
-if(WIN32 OR FAUDIO)
-    target_sources(snd PRIVATE snd_backend_xaudio2.c)
-    target_compile_definitions(snd PRIVATE SND_BACKEND_XAUDIO2)
-
-    if(NOT WIN32 OR FAUDIO)
-        find_package(PkgConfig REQUIRED)
-
-        # Use FAudio, a reimplementation of XAudio2
-        pkg_check_modules(FAUDIO IMPORTED_TARGET FAudio)
-        if(FAUDIO_FOUND)
-            target_link_libraries(86Box PkgConfig::FAUDIO)
-        else()
-            find_path(FAUDIO_INCLUDE_DIR NAMES "FAudio.h")
-            find_library(FAUDIO_LIBRARY FAudio)
-
-            target_link_libraries(86Box ${FAUDIO_LIBRARY})
-        endif()
-
-        include_directories(${FAUDIO_INCLUDE_DIRS})
-
-        set_property(SOURCE snd_backend_xaudio2.c PROPERTY COMPILE_DEFINITIONS USE_FAUDIO)
-    endif()
-endif()
 
 endif() # LIBRETRO
 
@@ -283,17 +232,21 @@ target_link_libraries(86Box esfmu)
 add_subdirectory(ymfm)
 target_link_libraries(86Box ymfm)
 
+add_subdirectory(saasound)
+target_link_libraries(86Box saasound)
+
 target_sources(snd PRIVATE midi_opl4.c midi_opl4_yrw801.c)
 
 if(SOUNDCANVAS)
     target_compile_definitions(snd PRIVATE USE_SOUNDCANVAS)
     target_sources(snd PRIVATE
         midi_soundcanvas.c
+        midi_88emu.c
         clap/clap_event_list.c
         clap/clap_host.c
     )
     if(NOT WIN32)
-        target_link_libraries(86Box dl)
+        target_link_libraries(86Box ${CMAKE_DL_LIBS})
     endif()
 endif()
 
@@ -328,7 +281,7 @@ if(SERIALPORT_FOUND OR DEFINED LIBSERIALPORT_ROOT)
         target_link_libraries(86Box ${SERIALPORT_LIBRARIES} SetupAPI)
     else()
         include_directories(${SERIALPORT_INCLUDE_DIRS})
-        target_link_libraries(86Box ${SERIALPORT_LIBRARIES})
+        target_link_libraries(86Box ${SERIALPORT_LINK_LIBRARIES})
     endif()
     target_sources(snd PRIVATE
     snd_opl2board.c

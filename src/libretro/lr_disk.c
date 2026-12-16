@@ -27,6 +27,7 @@
 #include <86box/fdd.h>
 #include <86box/scsi_device.h>
 #include <86box/cdrom.h>
+#include <86box/media.h>
 #include <86box/plat.h>
 
 #include "libretro.h"
@@ -202,7 +203,7 @@ insert(const lr_image_t *img)
                 cdrom[0].insert(cdrom[0].priv);
         }
     } else
-        floppy_mount(0, (char *) img->path, 0);
+        media_mount(MEDIA_FLOPPY, 0, img->path, 0, NULL);
     lr_log(RETRO_LOG_INFO, "%s in %s\n", img->path, img->kind == LR_MEDIA_CD ? "the CD-ROM drive" : "drive A:");
 }
 
@@ -217,7 +218,7 @@ set_eject_state(bool eject)
         else if (images[current].kind == LR_MEDIA_CD)
             cdrom_eject(0);
         else
-            floppy_eject(0);
+            media_eject(MEDIA_FLOPPY, 0);
     }
     ejected = eject;
     return true;

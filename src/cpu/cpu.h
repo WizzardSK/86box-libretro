@@ -685,6 +685,8 @@ extern int cpu_rom_prefetch_cycles;
 extern int cpu_mca_bus;
 extern int io_waitstates;
 extern int reg_op_waitstates;
+extern int cpu_dram_line_fill;
+extern void cpu_set_dram_burst(int clocks);
 extern int cpu_old_paging;
 extern int cpu_cache_int_enabled;
 extern int cpu_cache_ext_enabled;
@@ -764,8 +766,8 @@ extern void codegen_reset(void);
 extern void cpu_set_edx(void);
 extern int  divl(uint32_t val);
 extern void execx86(int32_t cycs);
-extern void execx86_new(int32_t cycs);
 extern void execvx0(int32_t cycs);
+extern void execxtce(int32_t cycs);
 extern void enter_smm(int in_hlt);
 extern void enter_smm_check(int in_hlt);
 extern void leave_smm(void);
@@ -884,6 +886,9 @@ extern int soft_reset_387;
 
 extern int reset_on_hlt;
 extern int hlt_reset_pending;
+/* Called when HLT stops the CPU, for boards that act on the halt cycle. */
+extern void (*hlt_hook)(void *priv);
+extern void  *hlt_hook_priv;
 
 extern cyrix_t cyrix;
 
@@ -971,6 +976,11 @@ extern void     set_ip_808x(uint16_t new_ip);
 extern void interrupt_808x(uint16_t addr);
 
 extern void reset_vx0(int hard);
+extern void xtce_reset(int hard);
+
+/* Lowest address of the 8-bit ISA memory window on the XTCE cores' bus model;
+   0 for the default (the end of the base RAM, or A0000h). */
+extern int xtce_isa_base;
 extern int  vx0_i8080_state(uint16_t *pc, uint16_t *sp, uint8_t *r, uint8_t *flags);
 
 /*
@@ -1180,6 +1190,8 @@ extern int fpu_ferr;
    it to a 8259 installs this, and NULL leaves it on the CPU's NMI input. */
 extern void (*fpu_int_line)(int level);
 extern void fpu_int_set(int level);
+
+extern int fpu_irq;
 
 extern int in_lock;
 

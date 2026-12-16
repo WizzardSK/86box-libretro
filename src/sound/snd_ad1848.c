@@ -77,6 +77,17 @@ static const int16_t adpcm_step_table[89] = {
     15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
 };
 
+static void
+ad1848_irq(ad1848_t *ad1848, int level)
+{
+    if (ad1848->irq_update)
+        ad1848->irq_update(ad1848->irq_priv, level);
+    else if (level)
+        picint(1 << ad1848->irq);
+    else
+        picintc(1 << ad1848->irq);
+}
+
 void
 ad1848_setirq(ad1848_t *ad1848, int irq)
 {
@@ -121,17 +132,29 @@ recalc_ad1848_filter(const int playback_freq, void *priv)
 {
     ad1848_t *ad1848 = (ad1848_t *) priv;
 
-    /* Cutoff frequency = playback * 0.45 (AD1848)/playback * 0.4 (later chips) */
+    /* The DAC's interpolation filter, as far as it reaches below half the playback rate (the host rate follows
+       the playback rate). Fitted to the datasheet plots: the AD1848K is flat up to 0.46 Fs and 5 dB down at
+       0.49 Fs; the CS4231A starts to fall at 0.40 Fs and is 2.5 dB down at 0.45 Fs and 8.6 dB at 0.49 Fs, a
+       gentler slope that takes a shorter window. */
+    const int    is_ad1848 = (ad1848->type == AD1848_TYPE_DEFAULT);
+    const double fC        = is_ad1848 ? 0.485 : 0.4725;
+    const int    taps      = is_ad1848 ? SB16_NCoef : 35;
+    const int    first     = (SB16_NCoef - taps) / 2;
     int          n;
-    /* The host rate follows the playback rate, so there is nothing above the cutoff to remove. */
-    const double fC = (ad1848->type == AD1848_TYPE_DEFAULT) ? 0.45 : 0.4;
 
     (void) playback_freq;
 
     for (n = 0; n < SB16_NCoef; n++) {
+        const int k = n - first;
+
+        if ((k < 0) || (k >= taps)) {
+            low_fir_ad1848_coef[n] = 0.0;
+            continue;
+        }
+
         /* Blackman window */
-        const double w = 0.42 - (0.5 * cos((2.0 * n * M_PI) / (double) (SB16_NCoef - 1))) +
-                     (0.08 * cos((4.0 * n * M_PI) / (double) (SB16_NCoef - 1)));
+        const double w = 0.42 - (0.5 * cos((2.0 * k * M_PI) / (double) (taps - 1))) +
+                     (0.08 * cos((4.0 * k * M_PI) / (double) (taps - 1)));
         /* Sinc filter */
         const double h = sinc(2.0 * fC * ((double) n - ((double) (SB16_NCoef - 1) / 2.0)));
 
@@ -309,6 +332,17 @@ ad1848_updatefreq(ad1848_t *ad1848)
         ad1848->rec_freq        = (int) trunc(rec_freq);
         ad1848->rec_timer_latch = (uint64_t) ((double) TIMER_USEC * (1000000.0 / (double) ad1848->rec_freq));
     }
+
+    /* Drivers set the rate before they start playback, so that the source
+       runs at it from the first sample on. */
+    sound_source_set_rate(ad1848->src, (double) ad1848->freq);
+}
+
+void
+ad1848_set_source(ad1848_t *ad1848, void *src)
+{
+    ad1848->src = src;
+    sound_source_set_rate(ad1848->src, (double) ad1848->freq);
 }
 
 uint8_t
@@ -677,7 +711,7 @@ readonly_x:
                     val = ad1848->regs[24] & ((val & 0x70) | 0x0f);
                     if (!(val & 0x70)) {
                         ad1848->status &= 0xfe;
-                        picintc(1 << ad1848->irq);
+                        ad1848_irq(ad1848, 0);
                     }
                     break;
 
@@ -727,7 +761,7 @@ readonly_i:
         case 2:
             /* A status write acknowledges the interrupt and deasserts INT. */
             if (ad1848->status & 0x01)
-                picintc(1 << ad1848->irq);
+                ad1848_irq(ad1848, 0);
             ad1848->status &= 0xfe;
             ad1848->regs[24] &= 0x0f;
             break;
@@ -1115,9 +1149,9 @@ ad1848_input_poll(void *priv)
                 ad1848->regs[24] |= 0x20;
             }
             if (ad1848->regs[10] & 2)
-                picint(1 << ad1848->irq);
+                ad1848_irq(ad1848, 1);
             else
-                picintc(1 << ad1848->irq);
+                ad1848_irq(ad1848, 0);
         }
 
         if (!(ad1848->adpcm_pos & 7)) { /* ADPCM counts down every 4 bytes */
@@ -1277,9 +1311,9 @@ ad1848_pio_poll(void *priv)
                     ad1848->regs[24] |= 0x10;
                 }
                 if (ad1848->regs[10] & 2)
-                    picint(1 << ad1848->irq);
+                    ad1848_irq(ad1848, 1);
                 else
-                    picintc(1 << ad1848->irq);
+                    ad1848_irq(ad1848, 0);
             }
         }
     } else {
@@ -1390,9 +1424,9 @@ ad1848_poll(void *priv)
                 ad1848->regs[24] |= 0x10;
             }
             if (ad1848->regs[10] & 2)
-                picint(1 << ad1848->irq);
+                ad1848_irq(ad1848, 1);
             else
-                picintc(1 << ad1848->irq);
+                ad1848_irq(ad1848, 0);
         }
 
         if (!(ad1848->adpcm_pos & 7)) { /* ADPCM counts down every 4 bytes */
@@ -1415,7 +1449,7 @@ cs4231a_irq_poll(void *priv)
 
     if (ad1848->irq_timer_count < 0) {
         ad1848_log("Firing timer IRQ\n");
-        picint(1 << ad1848->irq);
+        ad1848_irq(ad1848, 1);
         ad1848_log("Setting timer interrupt bit in I24\n");
         ad1848->regs[24] |= 0x40;
         ad1848_log("Setting global interrupt bit in Status\n");
@@ -1447,6 +1481,35 @@ ad1848_filter_cd_audio(int channel, double *buffer, void *priv)
     *buffer = c;
 }
 
+/* An analog input's gain into the output mix (I2/I3, I4/I5, or the CS4231's
+   and OPTi 930's line I18/I19), at CD audio's scale: 1.0 is 0 dB, 0 when
+   muted or when the chip lacks that input. */
+void
+ad1848_get_input_gain(const ad1848_t *ad1848, int channel, double *l, double *r)
+{
+    *l = *r = 0.0;
+
+    if ((channel != AD1848_AUX1) && (channel != AD1848_AUX2) && (channel != AD1848_LINE_IN))
+        return;
+    if ((channel == AD1848_LINE_IN) && (ad1848->type < AD1848_TYPE_CS4231) && (ad1848->type != AD1848_TYPE_OPTI930))
+        return;
+
+    if (!(ad1848->regs[channel] & 0x80))
+        *l = ad1848_vols_5bits_aux_gain[ad1848->regs[channel] & 0x1f] / 65536.0;
+    if (!(ad1848->regs[channel + 1] & 0x80))
+        *r = ad1848_vols_5bits_aux_gain[ad1848->regs[channel + 1] & 0x1f] / 65536.0;
+}
+
+/* The line in through the input the board wires it to (line_reg), for the
+   boards' line monitor callbacks. */
+void
+ad1848_line_gain(void *priv, double *l, double *r)
+{
+    const ad1848_t *ad1848 = (const ad1848_t *) priv;
+
+    ad1848_get_input_gain(ad1848, ad1848->line_reg, l, r);
+}
+
 void
 ad1848_filter_channel(void *priv, int channel, double *out_l, double *out_r)
 {
@@ -1466,6 +1529,93 @@ ad1848_filter_channel(void *priv, int channel, double *out_l, double *out_r)
         *out_r = 0.0;
     } else {
         *out_r = ((*out_r) * ad1848_vols_5bits_aux_gain[ad1848->regs[channel + 1] & 0x1f]) / 65536.0;
+    }
+}
+
+static void
+ad1848_record_aa_design(ad1848_t *ad1848, int out_rate, int in_rate)
+{
+    const double fc    = (0.9 * 0.5) * ((double) out_rate);
+    const double w0    = (2.0 * M_PI * fc) / ((double) in_rate);
+    const double cw    = cos(w0);
+    const double sw    = sin(w0);
+    const double alpha = sw / (2.0 * 0.70710678118654752);
+    const double a0    = 1.0 + alpha;
+
+    ad1848->record_aa_b0_mic = ((1.0 - cw) / 2.0) / a0;
+    ad1848->record_aa_b1_mic = (1.0 - cw) / a0;
+    ad1848->record_aa_b2_mic = ad1848->record_aa_b0_mic;
+    ad1848->record_aa_a1_mic = (-2.0 * cw) / a0;
+    ad1848->record_aa_a2_mic = (1.0 - alpha) / a0;
+}
+
+static double
+ad1848_record_aa_step(ad1848_t *ad1848, int ch, double x)
+{
+    const double y = (ad1848->record_aa_b0_mic * x) + ad1848->record_aa_z1_mic[ch];
+
+    ad1848->record_aa_z1_mic[ch] = (ad1848->record_aa_b1_mic * x) - (ad1848->record_aa_a1_mic * y)
+                                + ad1848->record_aa_z2_mic[ch];
+    ad1848->record_aa_z2_mic[ch] = (ad1848->record_aa_b2_mic * x) - (ad1848->record_aa_a2_mic * y);
+
+    return y;
+}
+
+/* WSS ADC input handling shared by board frontends. Uses the CS423x
+ * capture resampler and anti-alias filter, without requiring an SBPro DSP. */
+void
+ad1848_capture_split(ad1848_t *ad1848, const int16_t *host, const int16_t *line,
+                     int frames, int input_rate)
+{
+    int rate = ad1848->rec_freq > 0 ? ad1848->rec_freq : ad1848->freq;
+    if (rate <= 0 || input_rate <= 0 || frames <= 0)
+        return;
+    if (input_rate != ad1848->record_denom_mic || rate != ad1848->record_rate_mic) {
+        ad1848->record_denom_mic = input_rate;
+        ad1848->record_rate_mic = rate;
+        ad1848->record_phase_mic = 0;
+        ad1848->record_prev_valid_mic = 0;
+        memset(ad1848->record_aa_z1_mic, 0, sizeof(ad1848->record_aa_z1_mic));
+        memset(ad1848->record_aa_z2_mic, 0, sizeof(ad1848->record_aa_z2_mic));
+        ad1848->record_aa_active_mic = rate < input_rate;
+        if (ad1848->record_aa_active_mic)
+            ad1848_record_aa_design(ad1848, rate, input_rate);
+    }
+    double gain[2] = {
+        pow(10.0, 1.5 * (ad1848->regs[0] & 15) / 20.0),
+        pow(10.0, 1.5 * (ad1848->regs[1] & 15) / 20.0)
+    };
+    for (int frame = 0; frame < frames; frame++) {
+        int32_t in[2];
+        int32_t mic = host ? ((int32_t) host[2*frame] + host[2*frame+1]) / 2 : 0;
+        for (unsigned ch = 0; ch < 2; ch++) {
+            unsigned sel = ad1848->regs[ch] & 0xc0;
+            double value = sel == 0x80 ? mic : (sel == 0 && line ? line[2*frame+ch] : 0);
+            if (ad1848->record_aa_active_mic)
+                value = ad1848_record_aa_step(ad1848, ch, value);
+            value *= gain[ch];
+            in[ch] = value < -32768 ? -32768 : value > 32767 ? 32767 : (int32_t) value;
+        }
+        if (!ad1848->record_prev_valid_mic) {
+            ad1848->record_prev_l_mic = in[0];
+            ad1848->record_prev_r_mic = in[1];
+            ad1848->record_prev_valid_mic = 1;
+        }
+        ad1848->record_phase_mic += rate;
+        while (ad1848->record_phase_mic >= input_rate) {
+            ad1848->record_phase_mic -= input_rate;
+            int64_t num = rate - ad1848->record_phase_mic;
+            int32_t l = ad1848->record_prev_l_mic +
+                (in[0] - ad1848->record_prev_l_mic) * num / rate;
+            int32_t r = ad1848->record_prev_r_mic +
+                (in[1] - ad1848->record_prev_r_mic) * num / rate;
+            unsigned pos = ad1848->record_pos_write_mic;
+            ad1848->record_buffer[pos] = l;
+            ad1848->record_buffer[(pos + 1) & 0xffff] = r;
+            ad1848->record_pos_write_mic = (pos + 2) & 0xffff;
+        }
+        ad1848->record_prev_l_mic = in[0];
+        ad1848->record_prev_r_mic = in[1];
     }
 }
 
@@ -1565,7 +1715,8 @@ ad1848_init(ad1848_t *ad1848, uint8_t type)
                 attenuation -= 48.0;
         }
 
-        attenuation = pow(10, attenuation / 10);
+        /* dB of amplitude: 1.5 dB per code (AD1848K, CS4231A and CS4236B data sheets) */
+        attenuation = pow(10, attenuation / 20);
 
         ad1848_vols_7bits[c] = (int) (attenuation * 65536);
     }
@@ -1583,7 +1734,8 @@ ad1848_init(ad1848_t *ad1848, uint8_t type)
         if (c & 0x10)
             attenuation -= 24.0;
 
-        attenuation = pow(10, attenuation / 10);
+        /* dB of amplitude: +12 to -34.5 dB in 1.5 dB steps */
+        attenuation = pow(10, attenuation / 20);
 
         ad1848_vols_5bits_aux_gain[c] = (attenuation * 65536);
     }

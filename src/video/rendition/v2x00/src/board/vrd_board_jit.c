@@ -189,6 +189,8 @@ static void bridge_spr_write(void *user, uint8_t index, uint32_t val) {
         vrd_cpu *c = &((vrd_board_jit *)b->dynarec)->cpu;
         const uint64_t rgb = (UINT64_C(1) << 4u) | (UINT64_C(1) << 6u) | (UINT64_C(1) << 7u);
         const uint64_t alpha = index == RDV_PIXEL_FG_COLOR ? (UINT64_C(1) << 5u) : 0u;
+        const uint32_t iter_clear = index == RDV_PIXEL_FG_COLOR ? 0x0fu : 0x0du;
+        c->triangle_shadow_iter_color &= ~iter_clear;
         if ((c->drawctl & 15u) == 11u) {
             c->triangle_shadow[4u] = ((val >> 16u) & 255u) << 16u;
             c->triangle_shadow[6u] = ((val >> 8u) & 255u) << 16u;
@@ -286,9 +288,11 @@ static void bridge_vram_timing(void *user, vrd_cpu *cpu, uint32_t address, unsig
     }
     if (result != RDV_OK)
         return;
-    if (instruction)
-        board_jit_refresh_cache_ptrs(b, cpu);
-    else
+    if (instruction) {
+        /* A hit leaves the cache layout and enables unchanged. */
+        if (!cache_hit || !cpu->icache_lines)
+            board_jit_refresh_cache_ptrs(b, cpu);
+    } else
         cpu->last_timed_data_line = offset >> cpu->timed_d_line_shift;
     /* Fetch completion is measured from a zero-wait instruction hit.
      * For data accesses the base issue slot already covers one clock. */
@@ -354,7 +358,8 @@ static void jit_write_reg(vrd_cpu *c, uint8_t reg, uint32_t val) {
     (void)vrd_helper_write_special(c, phys, val);
 }
 
-static void tri_apply_shadow_mono(uint32_t *tri_regs, uint64_t *valid_mask, uint32_t drawctl,
+static void tri_apply_shadow_mono(uint32_t *tri_regs, uint64_t *valid_mask,
+                                  uint8_t *iter_color, uint32_t drawctl,
                                   unsigned idx, uint32_t val) {
     static const unsigned groups[6][3] = {
         {4u, 6u, 7u}, {8u, 10u, 11u}, {20u, 22u, 23u},
@@ -363,6 +368,8 @@ static void tri_apply_shadow_mono(uint32_t *tri_regs, uint64_t *valid_mask, uint
     tri_regs[idx] = val;
     if (valid_mask)
         *valid_mask |= (UINT64_C(1) << idx);
+    if (iter_color && idx >= 4u && idx <= 7u)
+        *iter_color &= (uint8_t)~(1u << (idx - 4u));
     if (!(drawctl & 0x4000u))
         return;
     for (unsigned g = 0u; g < 6u; ++g) {
@@ -375,6 +382,8 @@ static void tri_apply_shadow_mono(uint32_t *tri_regs, uint64_t *valid_mask, uint
                                (UINT64_C(1) << groups[g][1]) |
                                (UINT64_C(1) << groups[g][2]);
             }
+            if (iter_color && g == 0u)
+                *iter_color &= (uint8_t)~0x0du;
             return;
         }
     }
@@ -700,6 +709,11 @@ static uint32_t bridge_gfx_exec(void *user, vrd_cpu *c, uint32_t pc, uint32_t ra
             c->in_size = saved_in_size;
             return 1u;
         }
+        {
+            const uint64_t clear_mask = rdv_software_step_triangle_clear_mask(g, op, s2);
+            c->triangle_shadow_valid &= ~clear_mask;
+            c->triangle_shadow_iter_color &= ~(uint32_t)((clear_mask >> 4u) & 0x0fu);
+        }
         if (op == 0xd1u || op == 0xd9u) {
             c->seed       = sv;
             c->seed_index = idx;
@@ -746,34 +760,70 @@ static uint32_t bridge_gfx_exec(void *user, vrd_cpu *c, uint32_t pc, uint32_t ra
         memcpy(pkt.fill_registers, &c->gpr[128], 16u * sizeof(uint32_t));
 
         bridge_fill_refill_ctx refill_ctx = {b, c};
-        const uint32_t total_avail =
-            c->in_size + (b->host_fifo_count <= UINT32_MAX - c->in_size
-                              ? (uint32_t)b->host_fifo_count
-                              : UINT32_MAX - c->in_size);
+        uint32_t dma_avail = 0u;
+        const bool dma_fill_ready =
+            (op == 0xe7u || op == 0xebu || op == 0xefu) && b->dma.busy && !b->dma.faulted &&
+            b->dma.descriptor_loaded && b->dma.words_left && b->host.read_dword &&
+            b->host.bus_master_enabled && (b->pci_config[4] & 4u) && (b->native[0x72] & 8u);
+        if (dma_fill_ready) {
+            if (!b->dynarec_pace_dma) {
+                dma_avail = b->dma.words_left;
+            } else if (b->dynarec_paced_block_dma && c->cycles_left > 0) {
+                const uint64_t period = (uint64_t)b->fabric.host_word_cycles + 1u;
+                uint64_t next_t =
+                    b->dma_due_valid
+                        ? b->dma_due
+                        : ((b->fabric.host_bus_busy_until > c->cycles + 1u
+                                ? b->fabric.host_bus_busy_until
+                                : c->cycles + 1u) +
+                           b->fabric.host_word_cycles);
+                if (b->dma_pace_floor > next_t)
+                    next_t = b->dma_pace_floor;
+                const uint64_t end_t = c->cycles + (uint64_t)c->cycles_left;
+                if (next_t <= end_t) {
+                    uint64_t can_deliver = 1u + (end_t - next_t) / period;
+                    if (can_deliver > b->dma.words_left)
+                        can_deliver = b->dma.words_left;
+                    dma_avail = (uint32_t)can_deliver;
+                }
+            }
+        }
+        const uint64_t avail64 =
+            (uint64_t)c->in_size + (uint64_t)b->host_fifo_count + (uint64_t)dma_avail;
+        const uint32_t total_avail = avail64 > UINT32_MAX ? UINT32_MAX : (uint32_t)avail64;
+        const uint64_t fill_start_cycles = c->cycles;
         unsigned pixels = 0u;
         rdv_result rc = rdv_software_graphics_fast_fill(
             g, &pkt, c->in_fifo, &c->in_head, &c->in_size, 31u, total_avail,
-            b->host_fifo_count ? bridge_fast_fill_refill : NULL, &refill_ctx, &pixels);
+            (b->host_fifo_count || dma_avail) ? bridge_fast_fill_refill : NULL, &refill_ctx,
+            &pixels);
         if (rc != RDV_OK)
             return 1u;
 
         jit_write_reg(c, d, pkt.base_address + pkt.operands[2][0]);
-        if (pixels && g->bytes_per_pixel)
+        /* Our observer already invalidated this range, or proved there was no
+         * translated code to invalidate. Keep the explicit notification for
+         * alternate memory bindings and callbacks that can change that state. */
+        if (pixels && g->bytes_per_pixel &&
+            (!vrd_board_jit_observes_writes(b) || g->risc->memory != &b->device.mem ||
+             b->device.mem.write_watch))
             vrd_board_jit_invalidate(b, pkt.base_address, pixels * g->bytes_per_pixel);
         r->graphics_submissions++;
         /* RDV-EVID-135: either book shared DRAM bursts or use ideal interface
-         * throughput when the shared model is disabled. */
-        uint64_t extra = 0u;
+         * throughput when the shared model is disabled. Overlap with any host
+         * DMA wait already elapsed during refill. */
+        uint64_t target_cycles = fill_start_cycles;
         if (b->fabric.cfg.pixel_burst_bytes) {
-            extra = rdv_software_fill_memory_ready(g, &pkt, pkt.base_address, pixels, c->cycles) -
-                    c->cycles;
+            target_cycles =
+                rdv_software_fill_memory_ready(g, &pkt, pkt.base_address, pixels, fill_start_cycles);
         } else if (g->bytes_per_pixel) {
             unsigned ideal;
             if (rdv_clock_memory_transfer_clocks((uint64_t)pixels * g->bytes_per_pixel, 8u,
                                                  b->fabric.cfg.mclk_numerator,
                                                  b->fabric.cfg.mclk_denominator, &ideal) == RDV_OK)
-                extra = ideal;
+                target_cycles = fill_start_cycles + ideal;
         }
+        uint64_t extra = target_cycles > c->cycles ? target_cycles - c->cycles : 0u;
         if (extra > INT32_MAX / 2u)
             extra = INT32_MAX / 2u;
         if (extra) {
@@ -958,7 +1008,14 @@ static uint32_t bridge_gfx_exec(void *user, vrd_cpu *c, uint32_t pc, uint32_t ra
 
         const uint32_t old_count = r->graphics_count;
         unsigned pixels = 0u;
-        rdv_result rc = rdv_software_graphics_fast_draw(g, pkt, &pixels);
+        rdv_result rc;
+#ifdef RDV2X_THREADED_PIXELS
+        if (b->pixel_worker && b->device.mem.write_observer == board_jit_write_observer &&
+            b->device.mem.write_observer_user == b)
+            rc = rdv_software_fast_draw_threaded(g, pkt, &pixels, b->pixel_worker);
+        else
+#endif
+            rc = rdv_software_graphics_fast_draw(g, pkt, &pixels);
         if (rc != RDV_OK) {
             c->in_head = saved_in_head;
             c->in_size = saved_in_size;
@@ -1068,16 +1125,19 @@ static uint32_t bridge_gfx_exec(void *user, vrd_cpu *c, uint32_t pc, uint32_t ra
         pkt.operand_count   = 2u;
         pkt.triangle_shadow_tracked = 1u;
         pkt.triangle_shadow_valid   = c->triangle_shadow_valid;
+        pkt.triangle_shadow_iter_color = (uint8_t)(c->triangle_shadow_iter_color & 0x0fu);
         for (unsigned i = 0u; i < RDV_GRAPHICS_TRI_REGS; ++i)
             if (c->triangle_shadow_valid & (UINT64_C(1) << i))
                 pkt.triangle_registers[i] = c->triangle_shadow[i];
         /* Vector ADD precedes triangle launch and supplies final shadowed pair! */
         if (phys_d0 >= 128u && phys_d0 < 176u) {
             tri_apply_shadow_mono(pkt.triangle_registers, &pkt.triangle_shadow_valid,
+                                  &pkt.triangle_shadow_iter_color,
                                   c->drawctl, phys_d0 - 128u, res0);
         }
         if (phys_d1 >= 128u && phys_d1 < 176u) {
             tri_apply_shadow_mono(pkt.triangle_registers, &pkt.triangle_shadow_valid,
+                                  &pkt.triangle_shadow_iter_color,
                                   c->drawctl, phys_d1 - 128u, res1);
         }
 
@@ -1101,6 +1161,10 @@ static uint32_t bridge_gfx_exec(void *user, vrd_cpu *c, uint32_t pc, uint32_t ra
 
         jit_write_reg(c, d, res0);
         jit_write_reg(c, (uint8_t)(d + 1u), res1);
+        if (pkt.drawctl & 0x100u)
+            c->triangle_shadow_iter_color |= 0x0du;
+        if (pkt.drawctl & 0x200u)
+            c->triangle_shadow_iter_color |= 0x02u;
         r->graphics_submissions++;
         if (extra > 4u * 1024u * 1024u)
             extra = 4u * 1024u * 1024u;
@@ -1203,10 +1267,14 @@ void vrd_board_jit_invalidate(rdv_board_bus *b, uint32_t addr, uint32_t size) {
         j->cpu.prefetched_pc = UINT32_MAX;
         rdv_fabric_local_written(&b->fabric, addr, size);
     }
-    uint32_t p0 = addr >> VRD_SMC_PAGE_SHIFT;
     const uint32_t end = size > VRD_LOCAL_MAX - addr ? VRD_LOCAL_MAX : addr + size;
-    uint32_t p1 = (end - 1u) >> VRD_SMC_PAGE_SHIFT;
-    for (uint32_t p = p0; p <= p1 && p < VRD_SMC_NUM_PAGES; ++p) {
+    const uint32_t first = addr > j->jit.smc.min_addr ? addr : j->jit.smc.min_addr;
+    const uint32_t limit = end < j->jit.smc.max_addr ? end : j->jit.smc.max_addr;
+    if (first >= limit)
+        return;
+    const uint32_t p0 = first >> VRD_SMC_PAGE_SHIFT;
+    const uint32_t p1 = (limit - 1u) >> VRD_SMC_PAGE_SHIFT;
+    for (uint32_t p = p0; p <= p1; ++p) {
         if (j->jit.smc.page_count[p]) {
             vrd_jit_invalidate_range(&j->jit, &j->cpu, addr, size);
             return;
@@ -1229,8 +1297,13 @@ static bool fetch_be32(const rdv_memory *m, uint32_t pc, uint32_t *out) {
                ((uint32_t)p[2] << 8u)  | p[3];
         return true;
     }
-    if (pc >= VRD_ROM_BASE && m->rom && m->rom_bytes >= VRD_ROM_BYTES) {
-        const uint8_t *p = m->rom + (pc - VRD_ROM_BASE);
+    const uint8_t *rom_data = NULL;
+    if (pc >= VRD_ROM_BASE && m->rom && m->rom_bytes >= VRD_ROM_BYTES)
+        rom_data = m->rom + (pc - VRD_ROM_BASE);
+    else if (m->creative_flash && rdv_creative_flash_contains(pc, 4u))
+        rom_data = m->creative_flash + (pc - RDV_CREATIVE_FLASH_BASE);
+    if (rom_data) {
+        const uint8_t *p = rom_data;
         *out = ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |
                ((uint32_t)p[2] << 8u)  | p[3];
         return true;
@@ -1379,6 +1452,7 @@ static void sync_risc_to_cpu(const rdv_risc *r, vrd_cpu *c) {
     c->rom = (r->memory && r->memory->rom && r->memory->rom_bytes >= VRD_ROM_BYTES)
                  ? r->memory->rom
                  : NULL;
+    c->creative_flash = r->memory ? r->memory->creative_flash : NULL;
 
     c->in_head  = 0u;
     c->in_size  = r->input.size;
@@ -1394,6 +1468,7 @@ static void sync_risc_to_cpu(const rdv_risc *r, vrd_cpu *c) {
         memcpy(c->triangle_shadow, r->triangle_shadow, sizeof(c->triangle_shadow));
         c->triangle_shadow_valid = r->triangle_shadow_valid;
     }
+    c->triangle_shadow_iter_color = r->triangle_shadow_iter_color;
 }
 
 static void sync_cpu_to_risc(const vrd_cpu *c, rdv_risc *r) {
@@ -1430,6 +1505,7 @@ static void sync_cpu_to_risc(const vrd_cpu *c, rdv_risc *r) {
         memcpy(r->triangle_shadow, c->triangle_shadow, sizeof(r->triangle_shadow));
         r->triangle_shadow_valid = c->triangle_shadow_valid;
     }
+    r->triangle_shadow_iter_color = c->triangle_shadow_iter_color;
 }
 
 void vrd_board_jit_bind_observers(rdv_board_bus *b) {
@@ -1606,7 +1682,8 @@ bool vrd_board_jit_run(rdv_board_bus *b, unsigned budget, unsigned *ran_out,
 
     const rdv_memory *mem = r->memory;
     if (mem && (j->cpu.vram != mem->local || j->cpu.wrap_local != mem->wrap_local ||
-                j->cpu.rom != (mem->rom_bytes >= VRD_ROM_BYTES ? mem->rom : NULL))) {
+                j->cpu.rom != (mem->rom_bytes >= VRD_ROM_BYTES ? mem->rom : NULL) ||
+                j->cpu.creative_flash != mem->creative_flash)) {
         vrd_board_jit_flush(b);
     }
     if (r->custom_profile &&

@@ -78,6 +78,8 @@ uint32_t easeg;
 /* This is for the OPTI 283 special reset handling mode. */
 int reset_on_hlt;
 int hlt_reset_pending;
+void (*hlt_hook)(void *priv) = NULL;
+void  *hlt_hook_priv         = NULL;
 
 int fpu_cycles = 0;
 
@@ -685,8 +687,10 @@ reset_common(int hard, int src)
         device_reset_all(DEVICE_SOFTRESET);
 
     if (!is286) {
-        if (is_nec)
+        if (is_nec && cpu_legacy_808x)
             reset_vx0(hard);
+        else if ((!is186 || is_nec) && !cpu_legacy_808x)
+            xtce_reset(hard);
         else
             reset_808x(hard);
     }

@@ -4,6 +4,7 @@
 #include "vrd_decode.h"
 #include "vrd_jit.h"
 #include "vrd_types.h"
+#include "rdv2x/memory.h"
 #include <limits.h>
 #include <string.h>
 
@@ -131,6 +132,7 @@ uint32_t vrd_helper_write_special(vrd_cpu *c, uint32_t reg, uint32_t val) {
     switch (reg) {
     case 35u:
         c->seg = val & 0x7777u;
+        c->ic_key = vrd_compute_ic_key(c->seg, c->drawctl);
         return 0u;
     case 37u: {
         const uint32_t old_flag = c->flag;
@@ -147,6 +149,7 @@ uint32_t vrd_helper_write_special(vrd_cpu *c, uint32_t reg, uint32_t val) {
         return 0u;
     case 40u:
         c->drawctl = val;
+        c->ic_key = vrd_compute_ic_key(c->seg, c->drawctl);
         return 0u;
     case 47u:
         c->riscintr = (c->riscintr & ~0x003f0000u) | (val & 0x003f0000u);
@@ -183,8 +186,13 @@ uint32_t vrd_helper_read_mem_slow(vrd_cpu *c, uint32_t addr, uint32_t width) {
             return c->mmio_read(c->mmio_user, addr, width);
         return 0u;
     }
-    if (addr >= VRD_ROM_BASE && c->rom) {
-        const uint8_t *p = c->rom + (addr - VRD_ROM_BASE);
+    const uint8_t *rom_data = NULL;
+    if (addr >= VRD_ROM_BASE && c->rom)
+        rom_data = c->rom + (addr - VRD_ROM_BASE);
+    else if (c->creative_flash && rdv_creative_flash_contains(addr, width))
+        rom_data = c->creative_flash + (addr - RDV_CREATIVE_FLASH_BASE);
+    if (rom_data) {
+        const uint8_t *p = rom_data;
         if (width == 4u)
             return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |
                    ((uint32_t)p[2] << 8u)  | p[3];
@@ -321,6 +329,7 @@ void vrd_helper_sort(vrd_cpu *c, uint32_t packed_regs, uint32_t s1v, uint32_t s2
                     (((uint32_t)(v[1].idx >> 4u) & 7u) << 4u) |
                     (((uint32_t)(v[2].idx >> 4u) & 7u) << 8u);
     c->seg = (c->seg & 0x7000u) | (segv & 0x0777u);
+    c->ic_key = vrd_compute_ic_key(c->seg, c->drawctl);
     const bool short_span = c->profile && c->profile->risc.sort_comparison == RVUX_SORT_RAW_COORDINATES ?
                             (int64_t)v[2].val - 1 < v[0].val :
                             fixed_ceil_s32((uint32_t)v[2].val) - 1 < fixed_ceil_s32((uint32_t)v[0].val);
@@ -341,6 +350,8 @@ void vrd_helper_tri_shadow(vrd_cpu *c, uint32_t phys_reg, uint32_t val) {
     unsigned idx = phys_reg - 128u;
     c->triangle_shadow[idx] = val;
     c->triangle_shadow_valid |= (UINT64_C(1) << idx);
+    if (idx >= 4u && idx <= 7u)
+        c->triangle_shadow_iter_color &= ~(1u << (idx - 4u));
     if (c->drawctl & 0x4000u) { /* DrawCtl.mono */
         for (unsigned g = 0u; g < 6u; ++g) {
             for (unsigned l = 0u; l < 3u; ++l) {
@@ -351,6 +362,8 @@ void vrd_helper_tri_shadow(vrd_cpu *c, uint32_t phys_reg, uint32_t val) {
                     c->triangle_shadow_valid |= (UINT64_C(1) << groups[g][0]) |
                                                 (UINT64_C(1) << groups[g][1]) |
                                                 (UINT64_C(1) << groups[g][2]);
+                    if (g == 0u)
+                        c->triangle_shadow_iter_color &= ~0x0du;
                     return;
                 }
             }
