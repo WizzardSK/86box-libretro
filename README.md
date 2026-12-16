@@ -43,7 +43,7 @@ A change of the machine or its parts takes effect at Restart Content.
 - Libraries: on Linux glib, freetype, libpng, libsndfile and zlib come from the system; on Windows and macOS they are built into the core. libslirp (`src/libretro/deps/slirp`) and zstd are built into the core everywhere.
 - Not yet: savestates, Android.
 - Buildbot: `.gitlab-ci.yml` builds Linux x64 and aarch64 on the libretro buildbot; its images still need `libsndfile1-dev`. `.github/workflows/buildbot-preflight.yml` runs the same build on GitHub.
-- Upstream: 86Box's `master`, merged last on 16 December 2026 (152653de6).
+- Upstream: 86Box's `master`, merged last on 16 December 2026 (ed0ff7fb6).
 
 ## License
 
