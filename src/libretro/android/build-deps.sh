@@ -46,3 +46,18 @@ build freetype -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_BZIP
 clone https://github.com/libsndfile/libsndfile libsndfile 1.2.2
 build libsndfile -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF \
 	-DENABLE_EXTERNAL_LIBS=OFF -DENABLE_MPEG=OFF -DENABLE_CPACK=OFF -DINSTALL_MANPAGES=OFF
+
+# iconv: bionic has it only from API level 28
+echo "== libiconv"
+[ -d libiconv-1.17 ] || { curl -fsSL https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.17.tar.gz | tar xz; }
+case "$ABI" in
+	arm64-v8a) TRIPLE=aarch64-linux-android ;;
+	armeabi-v7a) TRIPLE=armv7a-linux-androideabi ;;
+	x86_64) TRIPLE=x86_64-linux-android ;;
+	x86) TRIPLE=i686-linux-android ;;
+esac
+TC=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
+(cd libiconv-1.17 && rm -rf b && mkdir b && cd b &&
+	CC="$TC/$TRIPLE$API-clang" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" CFLAGS="-O2 -fPIC" \
+	../configure --host="$TRIPLE" --prefix="$PREFIX" --enable-static --disable-shared --disable-nls >/dev/null &&
+	make -j"$NPROCS" >/dev/null && make install >/dev/null)
