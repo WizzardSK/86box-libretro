@@ -195,10 +195,11 @@ jobs:
             -D CMAKE_BUILD_TYPE=Release \
             -D LIBRETRO=ON \
             -D RELEASE=ON \
-            -D DYNAREC=ON
+            -D DYNAREC=ON > cfg.log 2>&1 || { cat cfg.log; grep -A6 "CMake Error" cfg.log | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' | sed 's/^/::error title=configure::/'; echo; exit 1; }
 
+      # the first errors as annotations too, readable while the run goes on
       - name: Build
-        run: cmake --build build --target 86Box
+        run: cmake --build build --target 86Box > build.log 2>&1 || { tail -60 build.log; grep -m 12 -B2 -A3 "error:" build.log | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' | sed 's/^/::error title=build::/'; echo; exit 1; }
 
       - name: Collect
         run: |
