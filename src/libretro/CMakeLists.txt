@@ -16,6 +16,9 @@ add_library(plat_common OBJECT
 target_compile_definitions(plat_common PRIVATE _FILE_OFFSET_BITS=64)
 if(NINTENDO_SWITCH2)
     target_sources(plat PRIVATE switch2/lr_noslirp.c switch2/lr_mman.c switch2/lr_posix.c)
+elseif(ANDROID)
+    # no glib for SLiRP on Android either
+    target_sources(plat PRIVATE switch2/lr_noslirp.c)
 endif()
 # Sockets, libraries and threads the way the standalone does them on each host
 if(WIN32)

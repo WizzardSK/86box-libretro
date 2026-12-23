@@ -157,3 +157,59 @@ jobs:
         with:
           name: 86box_libretro-macos-arm64
           path: out/
+
+  android:
+    name: libretro core (android-${{ matrix.abi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # zlib, libpng, freetype and libsndfile as static archives built with
+      # the NDK (src/libretro/android/build-deps.sh); no glib, so no SLiRP
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: android-deps-${{ matrix.abi }}-${{ hashFiles('src/libretro/android/build-deps.sh') }}
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build pkg-config
+          if [ ! -f deps/done ]; then
+            src/libretro/android/build-deps.sh deps ${{ matrix.abi }} 24 > deps.log 2>&1 || { tail -60 deps.log; exit 1; }
+            rm -rf deps/build; touch deps/done
+          fi
+          ls deps/lib
+
+      - name: Configure
+        run: |
+          export PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$PWD/deps/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR=
+          cmake -S . -B build -G Ninja \
+            -D CMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake \
+            -D ANDROID_ABI=${{ matrix.abi }} -D ANDROID_PLATFORM=android-24 -D ANDROID_STL=c++_static \
+            -D CMAKE_PREFIX_PATH="$PWD/deps" -D CMAKE_FIND_ROOT_PATH="$PWD/deps" \
+            -D PKG_CONFIG_ARGN=--static \
+            -D CMAKE_BUILD_TYPE=Release \
+            -D LIBRETRO=ON \
+            -D RELEASE=ON \
+            -D DYNAREC=ON
+
+      - name: Build
+        run: cmake --build build --target 86Box
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp "$(find build -name '86box_libretro*.so' | head -1)" out/86box_libretro_android.so
+          cp src/libretro/86box_libretro.info out/ 2>/dev/null || true
+          file out/86box_libretro_android.so
+          llvm-readelf() { "$ANDROID_NDK_ROOT"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf "$@"; }
+          llvm-readelf -d out/86box_libretro_android.so | grep NEEDED
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 86box_libretro-android-${{ matrix.abi }}
+          path: out/

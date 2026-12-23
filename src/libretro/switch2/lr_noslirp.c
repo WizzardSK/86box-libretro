@@ -1,6 +1,6 @@
 /*
- * 86Box libretro core, Switch 2 (libounce): SLiRP needs glib, which libounce
- * doesn't have, so the NAT network is left out. A card set to SLiRP has no
+ * 86Box libretro core, Switch 2 (libounce) and Android: SLiRP needs glib,
+ * which neither has, so the NAT network is left out. A card set to SLiRP has no
  * host side, as with the null driver.
  */
 #include <stdint.h>
@@ -19,7 +19,7 @@ noslirp_init(const netcard_t *card, const uint8_t *mac_addr, void *priv, char *n
     (void) mac_addr;
     (void) priv;
     if (netdrv_errbuf)
-        snprintf(netdrv_errbuf, NET_DRV_ERRBUF_SIZE, "SLiRP is not in the Switch 2 core");
+        snprintf(netdrv_errbuf, NET_DRV_ERRBUF_SIZE, "SLiRP is not in this core");
     return NULL;
 }
 
