@@ -4,6 +4,7 @@
 
 add_library(plat OBJECT
     lr_plat.c
+    lr_vfs.c
     lr_sound.c
 )
 target_compile_definitions(plat PUBLIC _FILE_OFFSET_BITS=64)

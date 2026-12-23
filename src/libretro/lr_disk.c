@@ -32,6 +32,7 @@
 
 #include "libretro.h"
 #include "lr_core.h"
+#include "lr_vfs.h"
 
 #define LR_MAX_IMAGES 32
 
@@ -79,6 +80,10 @@ lr_ext_is(const char *ext, const char *list)
 long long
 lr_file_size(const char *path)
 {
+    if (lr_path_has_scheme(path)) {
+        long long size = -1;
+        return (lr_vfs_stat(path, &size) & RETRO_VFS_STAT_IS_VALID) ? size : -1;
+    }
     struct stat st;
     return stat(path, &st) == 0 ? (long long) st.st_size : -1;
 }
@@ -133,7 +138,7 @@ lr_disk_init(const char *content)
         return;
     }
 
-    FILE *f = fopen(content, "r");
+    FILE *f = plat_fopen(content, "r");
     if (!f) {
         lr_log(RETRO_LOG_ERROR, "cannot read %s\n", content);
         return;

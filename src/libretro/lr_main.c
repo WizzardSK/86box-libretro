@@ -40,6 +40,7 @@
 
 #include "libretro.h"
 #include "lr_core.h"
+#include "lr_vfs.h"
 
 #define FRAME_RATE   60.0
 #define SAMPLE_RATE  48000
@@ -503,6 +504,9 @@ RETRO_API void
 retro_set_environment(retro_environment_t cb)
 {
     environ_cb = cb;
+    /* Content in a folder picked through Android's storage access (saf://)
+     * is read through RetroArch's VFS */
+    lr_vfs_init(cb);
 
     struct retro_log_callback logging;
     if (cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging))

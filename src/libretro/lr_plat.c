@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "lr_core.h"
+#include "lr_vfs.h"
 #include <86box/timer.h>
 #include <86box/nvr.h>
 #include <86box/config.h>
@@ -49,21 +50,26 @@ plat_chdir(char *str)
     return chdir(str);
 }
 
+/* A path only the frontend can open (Android's saf://) goes through its VFS */
 FILE *
 plat_fopen(const char *path, const char *mode)
 {
+    if (lr_fopen_hook && lr_path_has_scheme(path))
+        return lr_fopen_hook(path, mode);
     return fopen(path, mode);
 }
 
 FILE *
 plat_fopen64(const char *path, const char *mode)
 {
-    return fopen(path, mode);
+    return plat_fopen(path, mode);
 }
 
 int
 plat_dir_check(char *path)
 {
+    if (lr_path_has_scheme(path))
+        return (lr_vfs_stat(path, NULL) & RETRO_VFS_STAT_IS_DIRECTORY) != 0;
     struct stat stats;
     if (stat(path, &stats) < 0)
         return 0;
@@ -73,6 +79,10 @@ plat_dir_check(char *path)
 int
 plat_file_check(const char *path)
 {
+    if (lr_path_has_scheme(path)) {
+        const int flags = lr_vfs_stat(path, NULL);
+        return (flags & RETRO_VFS_STAT_IS_VALID) && !(flags & RETRO_VFS_STAT_IS_DIRECTORY);
+    }
     struct stat stats;
     if (stat(path, &stats) < 0)
         return 0;
@@ -638,7 +648,7 @@ plat_is_block_device(const char *path)
     return 0;
 #else
     struct stat stats;
-    if (stat(path, &stats) < 0)
+    if (lr_path_has_scheme(path) || stat(path, &stats) < 0)
         return 0;
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
     /* BSD systems use character devices for disk access, not block devices */

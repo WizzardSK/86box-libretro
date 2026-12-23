@@ -2143,8 +2143,11 @@ static chd_error metadata_find_entry(chd_file *chd, uint32_t metatag, uint32_t m
 /*-------------------------------------------------
 	core_stdio_fopen - core_file wrapper over fopen
 -------------------------------------------------*/
+/* 86Box: through the platform's fopen, which in the libretro core opens the
+   paths only the frontend can (Android's saf://) through its VFS */
+extern FILE *plat_fopen(const char *path, const char *mode);
 static void *core_stdio_fopen(char const *path) {
-	return fopen(path, "rb");
+	return plat_fopen(path, "rb");
 }
 
 /*-------------------------------------------------
