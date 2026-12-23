@@ -192,6 +192,7 @@ jobs:
             -D ANDROID_ABI=${{ matrix.abi }} -D ANDROID_PLATFORM=android-24 -D ANDROID_STL=c++_static \
             -D CMAKE_PREFIX_PATH="$PWD/deps" -D CMAKE_FIND_ROOT_PATH="$PWD/deps" \
             -D Iconv_INCLUDE_DIR="$PWD/deps/include" -D Iconv_LIBRARY="$PWD/deps/lib/libiconv.a" -D Iconv_IS_BUILT_IN=OFF \
+            -D CMAKE_C_FLAGS="-I$PWD/deps/include" -D CMAKE_CXX_FLAGS="-I$PWD/deps/include" \
             -D PKG_CONFIG_ARGN=--static \
             -D CMAKE_BUILD_TYPE=Release \
             -D LIBRETRO=ON \
