@@ -523,6 +523,12 @@ strnicmp(const char *s1, const char *s2, size_t n)
 #    include <sys/disklabel.h>
 #endif
 
+/* Bionic's sys/ioctl.h brings in termios' CR0 (an output flag, 0), which
+ * cpu.h's cr0 (cpu_state.CR0.l) then expands into in mem.h */
+#ifdef __ANDROID__
+#    undef CR0
+#endif
+
 
 
 #include <86box/86box.h>
@@ -802,8 +808,9 @@ plat_set_thread_name(void *thread, const char *name)
 int
 plat_run_command(const char *cmd, const char **env, const char *title)
 {
-#ifdef _WIN32
-    /* No host commands from the core on Windows */
+#if defined(_WIN32) || defined(__ANDROID__)
+    /* No host commands from the core on Windows, nor on Android, which has
+     * no terminal to run them in (and posix_spawn only from API 28) */
     (void) cmd;
     (void) env;
     (void) title;
